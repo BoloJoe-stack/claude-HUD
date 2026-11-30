@@ -20,3 +20,7 @@
 # 编辑器
 .vscode/
 .idea/
+
+# Python 字节码（hermes-bridge 的单测会生成）
+__pycache__/
+*.pyc

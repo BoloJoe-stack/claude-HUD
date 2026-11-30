@@ -26,6 +26,8 @@ mod hook;
 mod model;
 mod state;
 mod hooks_install;
+mod bridge_install;
+mod names;
 mod transcript;
 mod usage;
 mod view;
@@ -190,6 +192,44 @@ fn main() {
                 }
             }
         }
+        Some("--install-dsh-bridge") => {
+            let sessions = paths::real_sessions_dir();
+            let app_dir = sessions
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| sessions.clone());
+            report_bridge(
+                "claude-hud · dsh 桥接安装",
+                "claude-hud · dsh 桥接安装失败",
+                bridge_install::install_dsh(&app_dir, &home_dir()),
+            );
+        }
+        Some("--uninstall-dsh-bridge") => {
+            let sessions = paths::real_sessions_dir();
+            let app_dir = sessions
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| sessions.clone());
+            report_bridge(
+                "claude-hud · dsh 桥接卸载",
+                "claude-hud · dsh 桥接卸载失败",
+                bridge_install::uninstall_dsh(&app_dir, &home_dir(), &sessions),
+            );
+        }
+        Some("--install-hermes-bridge") => {
+            report_bridge(
+                "claude-hud · Hermes 桥接安装",
+                "claude-hud · Hermes 桥接安装失败",
+                bridge_install::install_hermes(&paths::real_sessions_dir()),
+            );
+        }
+        Some("--uninstall-hermes-bridge") => {
+            report_bridge(
+                "claude-hud · Hermes 桥接卸载",
+                "claude-hud · Hermes 桥接卸载失败",
+                bridge_install::uninstall_hermes(&paths::real_sessions_dir()),
+            );
+        }
         _ => {
             // spec §4.3 把"静默回落默认值"点名为本项目最危险的失效模式：配置坏了
             // 就悄悄用 1_000_000，百分比看起来完全合理、不会报错，只会让人在错误的
@@ -215,6 +255,42 @@ fn main() {
                 );
                 std::process::exit(1);
             }
+        }
+    }
+}
+
+// ---- 桥接安装命令 -----------------------------------------------------------------
+
+/// `%USERPROFILE%`；取不到时退回当前目录（dsh 的 profile 查找会因此报"未检测到"，比 panic 好）。
+fn home_dir() -> std::path::PathBuf {
+    std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// 桥接命令的统一出口：成功弹信息框，失败弹错误框并 `exit(1)`。
+///
+/// 与 `--install-hooks` 的失败路径同一口径：GUI 子系统下没有控制台，弹框只覆盖
+/// "人"这一半，脚本 / 父进程只能看退出码 —— 两者都要能看见失败。
+fn report_bridge(title_ok: &str, title_err: &str, result: Result<String, String>) {
+    // 双通道，与 `--version` 同一套判据：有控制台就写 stdout（脚本能读走），
+    // 没有控制台（双击 / Win+R）才弹框。GUI 子系统下 stdout 是无效句柄，
+    // 那一次写失败正好用来区分两种情形，不必额外查 `GetConsoleWindow`。
+    let emit = |title: &str, body: &str, is_error: bool| {
+        let printed = {
+            use std::io::Write as _;
+            let mut out = std::io::stdout();
+            writeln!(out, "{body}").is_ok() && out.flush().is_ok()
+        };
+        if !printed {
+            show_message(title, body, is_error);
+        }
+    };
+    match result {
+        Ok(message) => emit(title_ok, &message, false),
+        Err(error) => {
+            emit(title_err, &error, true);
+            std::process::exit(1);
         }
     }
 }

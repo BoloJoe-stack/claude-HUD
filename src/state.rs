@@ -2,12 +2,21 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// 状态文件的写者标识（`SessionState::provider`）。
+///
+/// 缺失一律按 Claude 处理 —— 这是 Claude 侧 hook 在引入该字段之前写下的文件的形态，
+/// 也是「宁可把一行归错区，也不能因为缺字段把它藏起来」这条规矩的落点。
+pub const PROVIDER_DSH: &str = "dsh";
+pub const PROVIDER_HERMES: &str = "hermes";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionState {
     pub session_id: String,
     pub cwd: String,
-    /// 这个状态文件由谁写（`docs/dsh桥接-方案-2026-11-24.md` 第 4.1 节）：
-    /// `Some("dsh")` = DeepSeek Harness 的桥接插件；缺失或其它值 = Claude Code。
+    /// 这个状态文件由谁写（`docs/dsh桥接-方案-2026-11-24.md` 第 4.1 节、
+    /// `docs/hermes桥接-方案-2026-11-30.md` 第 4.1 节）：
+    /// `Some("dsh")` = DeepSeek Harness 的桥接插件；`Some("hermes")` = Hermes Agent
+    /// 的桥接插件；缺失或其它值 = Claude Code。
     ///
     /// 三态与 `nested` 同一口径：**改造前写下的老文件没有这个字段 ⇒ `None`**，
     /// 一律按 Claude 处理 —— 宁可把它归到 Claude 区，也不能因为缺字段就把它藏起来。

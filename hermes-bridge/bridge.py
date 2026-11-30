@@ -1,0 +1,624 @@
+"""claude-hud Hermes bridge — pure logic and runtime glue.
+
+The HUD is a read-only consumer of `%APPDATA%\\claude-hud\\sessions\\*.json`; this
+module subscribes to Hermes plugin hooks and writes the same file format with
+``provider: "hermes"`` (contract: docs/hermes桥接-方案-2026-11-30.md §4).
+
+Design constraints:
+  * never raise into Hermes (a hook callback that raises is logged and skipped by
+    Hermes, but a slow one would still delay the turn);
+  * never write outside the HUD state directory and the bridge log;
+  * state is per session and only `state_since` matters to the HUD's timer, so a
+    state value that did not change must not refresh it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+import unicodedata
+from pathlib import Path
+from typing import Any, Callable, Iterable, Optional
+
+CONTRACT = 1
+PLUGIN_VERSION = "1.0.2"
+
+#: State files older than this are removed by the maintenance thread. A finished
+#: turn stays visible for half an hour — long enough to notice, short enough that
+#: an idle bridge does not accumulate rows.
+STATE_TTL_SECS = 30 * 60
+HEARTBEAT_EVERY_SECS = 15
+MAINTAIN_EVERY_SECS = 60
+WRITE_GAP_MS = 200
+LOG_MAX_BYTES = 256 * 1024
+
+#: Hermes surfaces that must not produce HUD rows: background machinery rather
+#: than conversations a person is watching.
+HIDDEN_SURFACES = frozenset({"cron", "kanban", "subagent", "internal", "system"})
+
+#: Messaging platforms hidden by default (user 2026-11-30: the IM conversation
+#: should not appear on the HUD). Override with `"hidden_platforms": []` in the
+#: plugin's config.json to show them, or list more platform names to hide.
+DEFAULT_HIDDEN_PLATFORMS = ("feishu",)
+
+#: Events that mean "a turn is running".
+WORKING_HOOKS = frozenset({"pre_llm_call"})
+#: Events that mean "a person has to answer something".
+WAITING_HOOKS = frozenset({"pre_approval_request", "on_human_input_request"})
+#: Events that end that wait.
+RESUME_HOOKS = frozenset({"post_approval_response", "on_human_input_resolved"})
+#: Events that create a row before anything has happened.
+SEED_HOOKS = frozenset({"on_session_start", "on_session_open"})
+#: Events that remove the row.
+DELETE_HOOKS = frozenset({"on_session_reset", "on_session_finalize", "on_session_delete"})
+
+HOOKS = (
+    "pre_llm_call",
+    "post_llm_call",
+    "post_tool_call",
+    "on_session_start",
+    "on_session_open",
+    "on_session_end",
+    "on_session_finalize",
+    "on_session_reset",
+    "on_session_delete",
+    "pre_approval_request",
+    "post_approval_response",
+    "on_human_input_request",
+    "on_human_input_resolved",
+    "subagent_start",
+    "subagent_stop",
+    "post_api_request",
+)
+
+
+#: 状态文件名只允许这些字符。`session_id` 直接拼进文件名，必须挡住 `..`、`/`、
+#: 绝对路径与 NUL —— 否则一个被篡改/异常的事件就能写到状态目录之外（2026-11-30
+#: 对抗测试抓到的越界写与越界删）。Hermes 的真实 id 形如 `local-<hex>` /
+#: `YYYYMMDD_HHMMSS_<hex>`，都落在这个集合内。
+_SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def safe_id(value: Any) -> Optional[str]:
+    """返回可安全用作文件名的 session id，否则 None（调用方丢弃该事件）。"""
+    if not isinstance(value, str):
+        return None
+    return value if _SAFE_ID.match(value) else None
+
+
+def _as_int(value: Any, default: int = 0) -> int:
+    """只接受真整数；`True`/`False` 是 `int` 的子类，必须排除（否则写成 JSON true）。"""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return default
+
+
+def _as_opt_int(value: Any) -> Optional[int]:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _display_width(text: str) -> int:
+    """Half-width units: CJK / full-width characters count as two."""
+    return sum(
+        2 if unicodedata.east_asian_width(ch) in ("W", "F", "A") else 1 for ch in text
+    )
+
+
+def simplify_title(text: Any, max_units: int = 30) -> Optional[str]:
+    """Turn the first user message into a row name.
+
+    Same job as the HUD's own `simplify_title` for Claude transcripts: drop links,
+    keep the first line, cap the width. Returns None when nothing usable remains
+    (the HUD then falls back to the folder name).
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None
+
+    line = text.strip().splitlines()[0]
+    # Markdown link -> its text; then bare URLs.
+    line = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", line)
+    line = re.sub(r"https?://\S+", "", line)
+    line = re.sub(r"\s+", " ", line).strip(" \t-—·:：")
+    if not line:
+        return None
+    out: list[str] = []
+    used = 0
+    for ch in line:
+        w = 2 if unicodedata.east_asian_width(ch) in ("W", "F", "A") else 1
+        if used + w > max_units:
+            return "".join(out).rstrip() + "…"
+        out.append(ch)
+        used += w
+    return "".join(out)
+
+
+def state_for_hook(hook: str, kw: dict, current: str) -> Optional[str]:
+    """Map a hook to a HUD state value, or None when the hook does not change it.
+
+    `on_session_end` is the authoritative turn boundary. `agent_loop_stopped` is
+    deliberately not subscribed: its payload carries `session_key`, not the
+    `session_id` this contract keys rows by, and the interrupted path already
+    emits `on_session_end(interrupted=True)`.
+    """
+    if hook in WORKING_HOOKS:
+        return "working"
+    if hook in WAITING_HOOKS:
+        return "waiting"
+    if hook in RESUME_HOOKS:
+        return "working"
+    if hook in SEED_HOOKS:
+        return "idle" if current in ("", "idle") else current
+    if hook == "on_session_end":
+        # 只认真正的 `True`：字符串 "false" 是真值，会把正常结束误判成被打断。
+        if kw.get("interrupted") is True:
+            return "interrupted"
+        if kw.get("completed") is True:
+            return "done"
+        return "error"
+    return None
+
+
+class Record:
+    __slots__ = (
+        "session_id",
+        "cwd",
+        "display_name",
+        "state",
+        "state_since",
+        "last_event",
+        "last_event_at",
+        "nested",
+        "context_tokens",
+        "context_limit",
+        "dirty_at",
+        "needs_write",
+    )
+
+    def __init__(self, session_id: str):
+        self.session_id = session_id
+        self.cwd = ""
+        self.display_name: Optional[str] = None
+        self.state = "idle"
+        self.state_since = 0
+        self.last_event = ""
+        self.last_event_at = 0
+        self.nested = False
+        self.context_tokens: Optional[int] = None
+        self.context_limit: Optional[int] = None
+        #: monotonic ms of the last time this record was written.
+        self.dirty_at = 0
+        #: a previous write failed; retry from the maintenance thread.
+        self.needs_write = False
+
+    def as_json(self) -> dict:
+        return {
+            "session_id": self.session_id,
+            "cwd": self.cwd,
+            "display_name": self.display_name,
+            "provider": "hermes",
+            "state": self.state,
+            "state_since": int(self.state_since),
+            "last_event": self.last_event,
+            "last_event_at": int(self.last_event_at),
+            "nested": self.nested,
+            "context_tokens": self.context_tokens,
+            "context_limit": self.context_limit,
+            "transcript_path": None,
+            "claude_pid": None,
+            "claude_start": None,
+            "last_assistant_message": None,
+            "notification_message": None,
+            "transcript_offset": 0,
+        }
+
+
+def record_from_json(data: dict) -> Optional[Record]:
+    sid = data.get("session_id")
+    if not isinstance(sid, str) or not sid:
+        return None
+    r = Record(sid)
+    r.cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else ""
+    dn = data.get("display_name")
+    r.display_name = dn if isinstance(dn, str) and dn else None
+    state = data.get("state")
+    r.state = state if isinstance(state, str) and state else "idle"
+    # 逐字段类型校验：一个手工写坏/旧版本写坏的文件不许让 `register(ctx)` 崩掉，
+    # 也不许把坏类型原样写回（HUD 的 serde 会因此整行丢弃）。
+    r.state_since = max(0, _as_int(data.get("state_since")))
+    event = data.get("last_event")
+    r.last_event = event if isinstance(event, str) else ""
+    r.last_event_at = max(0, _as_int(data.get("last_event_at")))
+    r.nested = data.get("nested") is True
+    r.context_tokens = _as_opt_int(data.get("context_tokens"))
+    r.context_limit = _as_opt_int(data.get("context_limit"))
+    return r
+
+
+def load_plugin_config(plugin_dir: Optional[Path] = None) -> dict:
+    """The `config.json` written by the installer; empty dict when absent/broken."""
+    base = plugin_dir or Path(__file__).resolve().parent
+    try:
+        data = json.loads((base / "config.json").read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def resolve_sessions_dir(plugin_dir: Optional[Path] = None) -> Optional[Path]:
+    """Where the HUD keeps its state files.
+
+    Order: `CLAUDE_HUD_SESSIONS_DIR` (the HUD's own test override) -> the
+    `config.json` next to this file (written by the installer) -> None, which
+    disables the bridge with a logged reason. Never guessed: a wrong path would
+    silently write rows nobody reads.
+    """
+    env = os.environ.get("CLAUDE_HUD_SESSIONS_DIR")
+    if env:
+        return Path(env)
+    value = load_plugin_config(plugin_dir).get("sessions_dir")
+    return Path(value) if isinstance(value, str) and value else None
+
+
+class Bridge:
+    """One bridge instance per Hermes process."""
+
+    def __init__(
+        self,
+        ctx: Any,
+        sessions_dir: Optional[Path] = None,
+        *,
+        now_fn: Callable[[], float] = time.time,
+        monotonic_fn: Callable[[], float] = time.monotonic,
+        start_thread: bool = True,
+        hidden_platforms: Optional[Iterable[str]] = None,
+    ):
+        self.ctx = ctx
+        self.sessions_dir = sessions_dir or resolve_sessions_dir()
+        if hidden_platforms is None:
+            configured = load_plugin_config().get(
+                "hidden_platforms", DEFAULT_HIDDEN_PLATFORMS
+            )
+            hidden_platforms = (
+                configured
+                if isinstance(configured, (list, tuple, set, frozenset))
+                else DEFAULT_HIDDEN_PLATFORMS
+            )
+        self.hidden_platforms = frozenset(
+            item for item in hidden_platforms if isinstance(item, str)
+        )
+        self.now = now_fn
+        self.monotonic = monotonic_fn
+        self.records: dict[str, Record] = {}
+        self._lock = threading.RLock()
+        self._nested_ids: set[str] = set()
+        self._last_heartbeat = 0.0
+        self._last_maintain = 0.0
+        self._thread: Optional[threading.Thread] = None
+        self._start_thread = start_thread
+        self._writes = 0
+
+    # ---- 生命周期 ---------------------------------------------------------
+
+    @property
+    def enabled(self) -> bool:
+        return self.sessions_dir is not None
+
+    def start(self) -> None:
+        if not self.enabled:
+            self.log("未配置 sessions_dir，桥接停用（config.json 缺失或无效）")
+            return
+        try:
+            self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"创建状态目录失败，桥接停用：{exc}")
+            self.sessions_dir = None
+            return
+        try:
+            self.load_existing()
+        except Exception as exc:  # noqa: BLE001 - 恢复失败也要继续注册钩子
+            self.log(f"恢复旧状态失败：{exc}")
+        for hook in HOOKS:
+            try:
+                self.ctx.register_hook(hook, self._make_handler(hook))
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"注册钩子 {hook} 失败：{exc}")
+        if self._start_thread:
+            self._thread = threading.Thread(
+                target=self._maintain_loop, name="claude-hud-hermes-bridge", daemon=True
+            )
+            self._thread.start()
+        self.log(f"桥接已启动 v{PLUGIN_VERSION}：恢复 {len(self.records)} 个会话")
+
+    def _make_handler(self, hook: str):
+        def handler(**kwargs: Any) -> None:
+            try:
+                self.handle(hook, kwargs)
+            except Exception:  # noqa: BLE001
+                pass
+
+        return handler
+
+    def _maintain_loop(self) -> None:
+        while True:
+            time.sleep(1.0)
+            try:
+                mono = self.monotonic()
+                if mono - self._last_heartbeat >= HEARTBEAT_EVERY_SECS:
+                    self._last_heartbeat = mono
+                    self.write_heartbeat()
+                if mono - self._last_maintain >= MAINTAIN_EVERY_SECS:
+                    self._last_maintain = mono
+                    self.maintain()
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ---- 事件 -------------------------------------------------------------
+
+    def handle(self, hook: str, kw: dict) -> None:
+        if not self.enabled:
+            return
+        # The subagent hooks carry the child id instead of `session_id`; they only
+        # maintain the nested marker, so they run before the row lookup.
+        if hook == "subagent_start":
+            child = kw.get("child_session_id")
+            if isinstance(child, str) and child:
+                with self._lock:
+                    self._nested_ids.add(child)
+            return
+        if hook == "subagent_stop":
+            child = kw.get("child_session_id") or kw.get("child_subagent_id")
+            if isinstance(child, str):
+                with self._lock:
+                    self._nested_ids.discard(child)
+            return
+
+        sid = safe_id(kw.get("session_id"))
+        if sid is None:
+            return
+        raw_platform = kw.get("platform")
+        platform = raw_platform if isinstance(raw_platform, str) else ""
+        if platform in HIDDEN_SURFACES or platform in self.hidden_platforms:
+            return
+
+        now = self.now()
+
+        if hook in DELETE_HOOKS:
+            ids = [sid]
+            extra = kw.get("deleted_ids")
+            if isinstance(extra, (list, tuple)):
+                ids.extend(x for x in (safe_id(v) for v in extra) if x)
+            with self._lock:
+                for one in ids:
+                    self.records.pop(one, None)
+                    self._delete_file(one)
+            return
+
+        parent = kw.get("parent_session_id") or kw.get("parent")
+        nested = bool(parent) and str(parent) != sid
+
+        with self._lock:
+            rec = self.records.get(sid)
+            if rec is None:
+                rec = Record(sid)
+                # 新记录从"现在"起算 idle：否则首个事件若不是状态事件
+                # （post_api_request / post_tool_call），HUD 会显示约 56 年的计时。
+                rec.state_since = int(now)
+                self.records[sid] = rec
+            changed = False
+
+            if nested:
+                rec.nested = True
+            if sid in self._nested_ids:
+                rec.nested = True
+
+            cwd = self._session_cwd()
+            if cwd and not rec.cwd:
+                rec.cwd = cwd
+
+            if hook == "pre_llm_call":
+                name = simplify_title(kw.get("user_message"))
+                if name and not rec.display_name:
+                    rec.display_name = name
+
+            if hook == "post_api_request":
+                usage = kw.get("usage")
+                if isinstance(usage, dict):
+                    tokens = _as_opt_int(usage.get("prompt_tokens"))
+                    if tokens is not None and tokens >= 0:
+                        rec.context_tokens = tokens
+                limit = _as_opt_int(kw.get("context_length"))
+                if limit is not None and limit > 0:
+                    rec.context_limit = limit
+
+            new_state = state_for_hook(hook, kw, rec.state)
+            # `state_since == 0` is an unsaved/new record: seed it too, otherwise the
+            # HUD would show a timer measured from 1970.
+            if new_state is not None and (new_state != rec.state or rec.state_since == 0):
+                rec.state = new_state
+                rec.state_since = now
+                changed = True
+
+            rec.last_event = hook
+            rec.last_event_at = int(now)
+
+            # Writes: state changes are immediate; the high-frequency API hook is
+            # rate limited per session so a long turn does not hammer the disk.
+            force = changed or rec.dirty_at == 0 or hook != "post_api_request"
+            mono_ms = int(self.monotonic() * 1000)
+            if force or mono_ms - rec.dirty_at >= WRITE_GAP_MS:
+                if self._write(rec):
+                    rec.dirty_at = mono_ms
+                    rec.needs_write = False
+                else:
+                    # 终态写失败（别的进程带着不共享删除的句柄打开着文件等）不能丢：
+                    # 维护线程会重试，否则 HUD 会一直停在旧状态直到 TTL。
+                    rec.needs_write = True
+
+    # ---- 文件 -------------------------------------------------------------
+
+    def _target(self, session_id: str) -> Path:
+        return self.sessions_dir / f"{session_id}.json"
+
+    def _write(self, rec: Record) -> bool:
+        target = self._target(rec.session_id)
+        tmp = target.with_name(
+            f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        try:
+            tmp.write_text(
+                json.dumps(rec.as_json(), ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            os.replace(tmp, target)
+            self._writes += 1
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"写状态文件失败 {target.name}：{exc}")
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+
+    def _delete_file(self, session_id: str) -> None:
+        try:
+            self._target(session_id).unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def load_existing(self) -> None:
+        """Adopt rows written before a gateway/plugin reload (same process family)."""
+        try:
+            entries = list(self.sessions_dir.glob("*.json"))
+        except Exception:  # noqa: BLE001
+            return
+        for path in entries:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict) or data.get("provider") != "hermes":
+                    continue
+                rec = record_from_json(data)
+            except Exception:  # noqa: BLE001 - 一个坏文件不许拖垮整个插件
+                continue
+            if rec is not None:
+                self.records[rec.session_id] = rec
+
+    def maintain(self) -> None:
+        """Drop records and files that have been silent past the TTL; retry failed writes."""
+        if not self.enabled:
+            return
+        cutoff = int(self.now()) - STATE_TTL_SECS
+        mono_ms = int(self.monotonic() * 1000)
+        with self._lock:
+            for sid, rec in list(self.records.items()):
+                if rec.last_event_at and rec.last_event_at < cutoff:
+                    self.records.pop(sid, None)
+                    self._delete_file(sid)
+                elif rec.needs_write and self._write(rec):
+                    rec.needs_write = False
+                    rec.dirty_at = mono_ms
+        # Files not in memory (written by another process, or before a reload):
+        # delete only our own provider's files, and only when their content says
+        # they are stale. The re-check and the unlink happen **under the lock** so
+        # a concurrent write in this process cannot slip in between them.
+        try:
+            entries = list(self.sessions_dir.glob("*.json"))
+        except Exception:  # noqa: BLE001
+            return
+        for path in entries:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict) or data.get("provider") != "hermes":
+                    continue
+                at = _as_opt_int(data.get("last_event_at"))
+                sid = data.get("session_id")
+            except Exception:  # noqa: BLE001
+                continue
+            if at is None or at >= cutoff or not isinstance(sid, str):
+                continue
+            with self._lock:
+                live = self.records.get(sid)
+                if live is not None and live.last_event_at >= cutoff:
+                    continue  # 刚被写活了，别删
+                self.records.pop(sid, None)
+                try:
+                    path.unlink(missing_ok=True)
+                except Exception:  # noqa: BLE001
+                    pass
+        # 崩溃在 "写 tmp / rename" 之间会留下残骸；正常路径不产生。
+        try:
+            now = self.now()
+            for path in self.sessions_dir.glob("*.tmp"):
+                try:
+                    if now - path.stat().st_mtime > 600:
+                        path.unlink(missing_ok=True)
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception:  # noqa: BLE001
+            pass
+
+    def write_heartbeat(self) -> None:
+        if not self.enabled:
+            return
+        heartbeat = self.sessions_dir.parent / "hermes-bridge.json"
+        tmp = heartbeat.with_name(
+            f"{heartbeat.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        # 多进程（网关 + 短命 CLI）各写一份，后写者胜出 ⇒ `pid` 与 `sessions`
+        # 会来回跳。HUD 与 doctor 只认 `contract` / `heartbeat_at`，`sessions`
+        # 是"这个写者自己看到的行数"，**不可作为全局读数**（2026-11-30 验收实测）。
+        payload = {
+            "contract": CONTRACT,
+            "version": PLUGIN_VERSION,
+            "pid": os.getpid(),
+            "heartbeat_at": int(self.now()),
+            "sessions": len(self.records),
+        }
+        try:
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp, heartbeat)
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"写心跳失败：{exc}")
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ---- 辅助 -------------------------------------------------------------
+
+    def _session_cwd(self) -> str:
+        try:
+            return str(self.ctx.session_cwd() or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def log(self, message: str) -> None:
+        if not self.enabled:
+            return
+        path = self.sessions_dir.parent / "hermes-bridge.log"
+        line = f"[{time.strftime('%Y-%m-%dT%H:%M:%S')}] {message}\n"
+        try:
+            if path.exists() and path.stat().st_size > LOG_MAX_BYTES:
+                rotated = path.with_suffix(".log.1")
+                os.replace(path, rotated)
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(line)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+__all__ = [
+    "Bridge",
+    "CONTRACT",
+    "HIDDEN_SURFACES",
+    "PLUGIN_VERSION",
+    "STATE_TTL_SECS",
+    "record_from_json",
+    "resolve_sessions_dir",
+    "simplify_title",
+    "state_for_hook",
+]

@@ -27,14 +27,47 @@ pub enum Progress {
 /// 它**不在**下面那串"没有读者"的名单里。判断某字段到底有没有读者的**唯一可靠依据
 /// 是 `cargo build` 的 never-read 列表**，不是这段注释。同理，M4 现在要恢复的是
 /// **当前工具**（`detail`），不是占比。
+/// 一条会话来自哪个工具。
+///
+/// 排序的第一关键字、分区条的标签、顶栏的分项计数都以它为准。枚举顺序即界面上
+/// 的段序（`Hermes` → `Claude` → `Dsh`），`derive(Ord)` 直接用这个顺序。
+/// Hermes 置顶是用户 2026-11-30 的裁定（"hermes 的会话显示放在最上面"）；
+/// Claude 仍在 dsh 之前。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Source {
+    Hermes,
+    Claude,
+    Dsh,
+}
+
+impl Source {
+    /// 状态文件的 `provider` 字段 → 来源。缺失或未知值按 Claude 处理
+    /// （见 `state::SessionState::provider`：宁可归错区，不能把行藏起来）。
+    pub fn from_provider(provider: Option<&str>) -> Source {
+        match provider {
+            Some(crate::state::PROVIDER_DSH) => Source::Dsh,
+            Some(crate::state::PROVIDER_HERMES) => Source::Hermes,
+            _ => Source::Claude,
+        }
+    }
+
+    /// 分区条上的小字；与状态文件里的 `provider` 取值一致，便于和桥接日志对照。
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::Claude => "claude",
+            Source::Dsh => "dsh",
+            Source::Hermes => "hermes",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Row {
     pub session_id: String,
-    /// 这条会话来自哪个工具：`true` = DeepSeek Harness（dsh），`false` = Claude Code。
-    ///
-    /// 界面按它**分区**：Claude 在上、dsh 在下，中间一条分隔线 + 「dsh」小标题
-    /// （用户 2026-11-24 裁定）。排序也先按它分组，组内沿用原来的四组优先级与"越久越前"。
-    pub is_dsh: bool,
+    /// 这条会话来自哪个工具。界面按它**分区**（用户 2026-11-24：
+    /// "claude 会话和 dsh 会话要分开"；2026-11-30 增加 Hermes），排序也先按它分组，
+    /// 组内沿用原来的四组优先级与"越久越前"。
+    pub source: Source,
     pub name: String,
     pub state: State,
     pub elapsed_secs: i64,
@@ -319,7 +352,7 @@ pub fn build_rows_with_deltas(
             (
                 Row {
                     session_id: s.session_id.clone(),
-                    is_dsh: s.provider.as_deref() == Some("dsh"),
+                    source: Source::from_provider(s.provider.as_deref()),
                     name,
                     state,
                     elapsed_secs: (now - s.state_since).max(0),
@@ -347,10 +380,10 @@ pub fn build_rows_with_deltas(
     // 一条"工作中干了 40 分钟"的会话，最近一次活动是 2 秒前，按旧口径它会排到最后、
     // 按新口径排到最前 —— 用户要的是后者。
     keyed.sort_by(|(a, _), (b, _)| {
-        // 第一关键字是来源：Claude 一律在前、dsh 一律在后（用户 2026-11-24："要分开"）。
-        // 组内仍然用原来的口径，两个组各自排各自的。
-        a.is_dsh
-            .cmp(&b.is_dsh)
+        // 第一关键字是来源：Hermes → Claude → dsh（用户 2026-11-24："要分开"；
+        // 2026-11-30 增补 Hermes 并置顶）。组内仍然用原来的口径，各段各自排各自的。
+        a.source
+            .cmp(&b.source)
             .then_with(|| priority(a.state).cmp(&priority(b.state)))
             .then_with(|| b.elapsed_secs.cmp(&a.elapsed_secs))
     });
@@ -362,14 +395,16 @@ pub fn aggregate(rows: &[Row]) -> Option<State> {
     rows.iter().map(|r| r.state).min_by_key(|s| priority(*s))
 }
 
-/// 界面上要画几条**分区标题**（分隔线 + 「dsh」小字）。
+/// 界面上要画几条**分区标题**（分隔线 + 来源小字）。
 ///
-/// 只有两个区都存在时才需要一条：只有 Claude 或只有 dsh 时没有必要分隔，
-/// 顶栏的计数已经把来源说清楚了。目前最多 1 条。
+/// 口径 = 「实际出现的来源数 − 1」：相邻两段之间各一条。只有一个来源时是 0
+/// （没有必要分隔，顶栏的计数已经把来源说清楚了）。`rows` 已按来源排好序，
+/// 所以来源变更点与这个数一一对应。
 pub fn section_count(rows: &[Row]) -> usize {
-    let has_dsh = rows.iter().any(|r| r.is_dsh);
-    let has_claude = rows.iter().any(|r| !r.is_dsh);
-    usize::from(has_dsh && has_claude)
+    let mut present: Vec<Source> = rows.iter().map(|r| r.source).collect();
+    present.sort();
+    present.dedup();
+    present.len().saturating_sub(1)
 }
 
 #[cfg(test)]
@@ -525,40 +560,70 @@ mod tests {
         s
     }
 
+    fn hermes(id: &str, state: &str, since: i64) -> SessionState {
+        let mut s = st(id, state, since, since);
+        s.provider = Some("hermes".into());
+        s
+    }
+
     #[test]
-    fn dsh_rows_always_sort_after_claude_rows() {
-        // 故意让 dsh 行处于"更该靠前"的状态（错误组），Claude 行处于工作中组：
-        // 分区是**第一关键字**，组内优先级不能把 dsh 提到 Claude 前面。
+    fn sessions_are_grouped_by_source_in_the_ruled_order() {
+        // 故意让后两段处于"更该靠前"的状态（错误组），Claude 行处于工作中组：
+        // 来源是**第一关键字**，组内优先级不能把 dsh / hermes 提到 Claude 前面。
         let states = vec![
+            hermes("hermes-err", "error", 10),
             dsh("session-err", "error", 10),
             st("claude-work", "working", 10, 10),
             dsh("session-work", "working", 10),
             st("claude-done", "done", 10, 10),
+            hermes("hermes-work", "working", 10),
         ];
         let rows = build_rows(&states, &Config::default(), 100);
-        let flags: Vec<bool> = rows.iter().map(|r| r.is_dsh).collect();
+        let sources: Vec<Source> = rows.iter().map(|r| r.source).collect();
         assert_eq!(
-            flags,
-            vec![false, false, true, true],
-            "Claude 一律在前、dsh 一律在后；组内仍按错误>完成>待办>工作"
+            sources,
+            vec![
+                Source::Hermes,
+                Source::Hermes,
+                Source::Claude,
+                Source::Claude,
+                Source::Dsh,
+                Source::Dsh
+            ],
+            "Hermes → Claude → dsh（Hermes 置顶，用户 2026-11-30）；组内仍按错误>完成>待办>工作"
         );
-        assert_eq!(rows[2].session_id, "session-err", "dsh 组内仍是错误优先");
+        assert_eq!(rows[0].session_id, "hermes-err", "hermes 组内仍是错误优先");
+        assert_eq!(rows[4].session_id, "session-err", "dsh 组内仍是错误优先");
     }
 
     #[test]
-    fn section_count_is_one_only_when_both_origins_are_present() {
-        let both = build_rows(
+    fn section_count_is_the_number_of_source_boundaries() {
+        let two = build_rows(
             &[st("c", "working", 10, 10), dsh("d", "working", 10)],
             &Config::default(),
             100,
         );
-        assert_eq!(section_count(&both), 1);
+        assert_eq!(section_count(&two), 1, "两个来源 ⇒ 一条分区标题");
+
+        let three = build_rows(
+            &[
+                st("c", "working", 10, 10),
+                dsh("d", "working", 10),
+                hermes("h", "working", 10),
+            ],
+            &Config::default(),
+            100,
+        );
+        assert_eq!(section_count(&three), 2, "三个来源 ⇒ 两条分区标题");
 
         let only_claude = build_rows(&[st("c", "working", 10, 10)], &Config::default(), 100);
         assert_eq!(section_count(&only_claude), 0, "只有 Claude 时不需要分区标题");
 
         let only_dsh = build_rows(&[dsh("d", "working", 10)], &Config::default(), 100);
         assert_eq!(section_count(&only_dsh), 0, "只有 dsh 时也不需要");
+
+        let only_hermes = build_rows(&[hermes("h", "working", 10)], &Config::default(), 100);
+        assert_eq!(section_count(&only_hermes), 0, "只有 hermes 时也不需要");
     }
 
     // ── 上下文来源（方案 §6）：会话自带的数优先，缺失才回落 ──

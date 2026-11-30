@@ -1,0 +1,21 @@
+name: hermes-hud-bridge
+version: "1.0.2"
+description: "Writes claude-hud state files from Hermes lifecycle hooks so the desktop HUD can show Hermes conversations. Observer only: no tools, no network, no config changes."
+author: "claude-hud"
+provides_hooks:
+  - pre_llm_call
+  - post_llm_call
+  - post_tool_call
+  - on_session_start
+  - on_session_open
+  - on_session_end
+  - on_session_finalize
+  - on_session_reset
+  - on_session_delete
+  - pre_approval_request
+  - post_approval_response
+  - on_human_input_request
+  - on_human_input_resolved
+  - subagent_start
+  - subagent_stop
+  - post_api_request

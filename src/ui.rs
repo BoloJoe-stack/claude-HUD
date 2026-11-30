@@ -1,6 +1,7 @@
 use crate::config;
 use crate::cursor;
 use crate::model::State;
+use crate::names;
 use crate::paths;
 use crate::poller;
 use crate::procinfo;
@@ -456,6 +457,8 @@ pub fn run() -> eframe::Result<()> {
                 last_ppp: None,
                 geom_diag: None,
                 startup_clamped: false,
+                names: names::load_from(&paths::real_names_dir()),
+                renaming: None,
             }))
         }),
     )
@@ -706,32 +709,41 @@ fn no_cjk_message(candidates: &[PathBuf]) -> String {
 /// offset，每轮都会从头重读整份 transcript —— 实测 5 个会话 88 MB 每轮 730 ms，
 /// 等于每秒白烧 0.7 秒 IO（这是"界面卡顿"的真正主因，不是只有第一轮慢）。
 /// 桥接心跳的过期阈值（秒）。方案 §4.2：15 秒一跳，允许连续丢 6 次 ⇒ 90 秒。
-const DSH_HEARTBEAT_STALE_SECS: i64 = 90;
+/// dsh 与 Hermes 两个桥接共用这一条。
+const BRIDGE_HEARTBEAT_STALE_SECS: i64 = 90;
 
-/// 心跳文件位置 = **状态目录的上一级**（`%APPDATA%\claude-hud\dsh-bridge.json`）。
+/// 心跳文件的契约版本（两个桥接相同，见各自方案 §4.2）。
+const BRIDGE_CONTRACT: i64 = 1;
+
+/// 心跳文件位置 = **状态目录的上一级**（如 `%APPDATA%\claude-hud\dsh-bridge.json`）。
 ///
 /// 故意从 `sessions_dir` 推，而不是再取一次 `%APPDATA%`：集成测试用
 /// `CLAUDE_HUD_SESSIONS_DIR` 指到临时目录时，心跳自然跟着落在它的兄弟位置，
 /// 不需要再加一个环境变量。
-fn dsh_heartbeat_path(sessions_dir: &Path) -> PathBuf {
+fn bridge_heartbeat_path(sessions_dir: &Path, file: &str) -> PathBuf {
     sessions_dir
         .parent()
-        .map(|p| p.join("dsh-bridge.json"))
-        .unwrap_or_else(|| sessions_dir.join("dsh-bridge.json"))
+        .map(|p| p.join(file))
+        .unwrap_or_else(|| sessions_dir.join(file))
 }
 
-/// 桥接心跳还活着吗。文件缺失 / 读不出 / 没有 `heartbeat_at` 一律算**不活** ——
-/// 方案 §4.2：文件缺失且存在 dsh 行时，视为桥接不可用，全部标记「已退出」。
-fn dsh_bridge_alive(heartbeat: &Path, now: i64) -> bool {
+/// 桥接心跳还活着吗。文件缺失 / 读不出 / 没有 `heartbeat_at` / `contract` 不是 1
+/// 一律算**不活** —— 方案 §4.2：文件缺失且存在对应来源的行时，视为桥接不可用，
+/// 全部标记「已退出」。契约版本不匹配同样按不可用处理：一个字段语义变了的桥接
+/// 写出来的行，挂件没有资格按老口径解释。
+fn bridge_alive(heartbeat: &Path, now: i64) -> bool {
     let Ok(text) = std::fs::read_to_string(heartbeat) else {
         return false;
     };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
         return false;
     };
+    if v.get("contract").and_then(|x| x.as_i64()) != Some(BRIDGE_CONTRACT) {
+        return false;
+    }
     v.get("heartbeat_at")
         .and_then(|x| x.as_i64())
-        .is_some_and(|at| now - at <= DSH_HEARTBEAT_STALE_SECS)
+        .is_some_and(|at| now - at <= BRIDGE_HEARTBEAT_STALE_SECS)
 }
 
 fn poll_once(
@@ -784,20 +796,26 @@ fn poll_once(
     // 判错不吃亏：真会话下一轮 `host_is_gone` 返回假 ⇒ streak 归零 ⇒ 照常画出来
     // （只晚一轮，且**不会被移除**）—— 与 09-15 那条裁定的安全方向一致。
     //
-    // dsh 行例外（方案 §4.2）：它们没有 `claude_pid`，存活完全由**桥接心跳**承担。
-    // 没有 dsh 行时连文件都不读（零开销）。
-    let has_dsh = states
-        .iter()
-        .any(|s| s.provider.as_deref() == Some("dsh"));
-    let bridge_alive = !has_dsh || dsh_bridge_alive(&dsh_heartbeat_path(dir), now);
+    // dsh / Hermes 行例外（各自方案 §4.2）：它们没有 `claude_pid`，存活完全由
+    // **桥接心跳**承担。没有对应来源的行时连文件都不读（零开销）。
+    let has = |provider: &str| states.iter().any(|s| s.provider.as_deref() == Some(provider));
+    let dsh_alive =
+        !has(state::PROVIDER_DSH) || bridge_alive(&bridge_heartbeat_path(dir, "dsh-bridge.json"), now);
+    let hermes_alive = !has(state::PROVIDER_HERMES)
+        || bridge_alive(&bridge_heartbeat_path(dir, "hermes-bridge.json"), now);
 
     let mut gone: HashSet<String> = HashSet::new();
     let mut never_shown: HashSet<String> = HashSet::new();
     for s in states.iter() {
         let first_sight = !dead_streak.contains_key(&s.session_id);
         let streak = dead_streak.entry(s.session_id.clone()).or_insert(0);
-        *streak = if s.provider.as_deref() == Some("dsh") {
-            if bridge_alive {
+        let bridge_ok = match s.provider.as_deref() {
+            Some(state::PROVIDER_DSH) => Some(dsh_alive),
+            Some(state::PROVIDER_HERMES) => Some(hermes_alive),
+            _ => None,
+        };
+        *streak = if let Some(alive) = bridge_ok {
+            if alive {
                 0
             } else {
                 *streak + 1
@@ -2020,7 +2038,10 @@ fn draw_row(
     bar_color: egui::Color32,
     cfg: &config::Config,
     next_section: Option<&str>,
-) {
+    rename: Option<&mut RenameState>,
+) -> Option<RenameAction> {
+    let mut rename_action: Option<RenameAction> = None;
+    let mut rename = rename;
     // 两行的行高各自现算 —— `paint_right` 要它当居中基准。
     //
     // 第一行取**这一行里每一个字块的最高者**。三个都要算进来，别只取会名与状态词：
@@ -2071,15 +2092,47 @@ fn draw_row(
             BAR_ROUNDING,
             bar_color,
         );
-        ui.label(
-            egui::RichText::new(name)
-                .strong()
-                // 会名**不走数码体**（用户 2026-09-15："会话标题不要用数码的字体，
-                // 现在里面的数字还是数码格式"）—— 名字里的数字（`v3`、`2026`）与
-                // 其余字符同字体。见 `TEXT_FAMILY`。
-                .font(text_font(NAME_SIZE))
-                .color(TEXT_COLOR),
-        );
+        // 改名模式（用户 2026-11-30）：把会名原位换成单行输入框 —— **不弹窗**。
+        // 真机实测：egui 的独立 Window 在这套 eframe 0.36 的 `App::ui` 根 Ui 上收不到
+        // 鼠标点击（面板内的 `ui.interact` 正常），所以编辑控件必须画在面板层里。
+        // Enter 保存、Esc 取消；留空保存 = 恢复默认名。
+        if let Some(state) = rename.as_mut() {
+            let budget = name_budget(ui, row);
+            // ⚠️ **必须在 `ui.add(TextEdit)` 之前读按键**：单行 TextEdit 会在
+            // 处理回车/取消时把事件 consume 掉，加完之后再查 `key_pressed` 永远是
+            // false（真机实测：字能敲进去、回车没反应）。
+            let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let escape_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut state.buffer)
+                    .desired_width(budget.max(60.0))
+                    .font(text_font(NAME_SIZE))
+                    .margin(egui::Margin::symmetric(2, 0))
+                    .hint_text("留空恢复默认"),
+            );
+            if !state.focus_requested {
+                response.request_focus();
+                state.focus_requested = true;
+            }
+            if enter_pressed {
+                rename_action = Some(RenameAction::Commit {
+                    session_id: row.session_id.clone(),
+                    text: state.buffer.clone(),
+                });
+            } else if escape_pressed {
+                rename_action = Some(RenameAction::Cancel);
+            }
+        } else {
+            ui.label(
+                egui::RichText::new(name)
+                    .strong()
+                    // 会名**不走数码体**（用户 2026-09-15："会话标题不要用数码的字体，
+                    // 现在里面的数字还是数码格式"）—— 名字里的数字（`v3`、`2026`）与
+                    // 其余字符同字体。见 `TEXT_FAMILY`。
+                    .font(text_font(NAME_SIZE))
+                    .color(TEXT_COLOR),
+            );
+        }
         // 宿主没了就压过一切：见 `EXITED_LABEL` 的注释。
         let (label, color) = state_text(row);
         // **状态词与计时成右组贴右缘**（用户 2026-09-15 第三轮裁定）。改前它俩
@@ -2132,11 +2185,17 @@ fn draw_row(
         // 专门调过的不变量（`MIN_INNER_WIDTH` 取 220 的理由就是它）。
         // 第二行左段本来是空的（`上下文 N%` 实测 65.44pt，后面到 `子代理 N` 还有余量），
         // 放这里**不挤会名**。（11.25pt 之后这段余量在最窄窗只剩 17.53pt，见上一段的账。）
-        ui.label(
-            egui::RichText::new(usage::fmt_tokens(tokens))
-                .size(TOKENS_SIZE)
-                .color(TOKENS_COLOR),
-        );
+        //
+        // **只给 Claude 行画这个数**（2026-11-30）：账本只扫 Claude 的转录，dsh / Hermes
+        // 的会话在账本里没有条目，`session_tokens` 恒为 0 —— 画出来就是"今天一次没用"，
+        // 而真实情况是"不知道"。Claude 行的 0 是真值（当天确实没用），照旧画。
+        if row.source == view::Source::Claude {
+            ui.label(
+                egui::RichText::new(usage::fmt_tokens(tokens))
+                    .size(TOKENS_SIZE)
+                    .color(TOKENS_COLOR),
+            );
+        }
         if let Some(label) = running_label(ui, row) {
             sub_rect = Some(
                 paint_right(
@@ -2175,6 +2234,7 @@ fn draw_row(
             ui.add_space(EXTRA_ROW_GAP);
         }
     }
+    rename_action
 }
 
 /// 这一帧量到的**纵向版面**，给"窗口跟着会话条数自动贴合"用（见 [`App::auto_fit`]）。
@@ -2182,7 +2242,24 @@ fn draw_row(
 /// 为什么不在外面再推一遍常数：行高、顶栏高度、两条会话之间的前进量都随字号与字体栈
 /// 走，外面照抄一组数字，改字号那天就会**悄悄**贴合错（本仓"实测数字不保鲜"的老毛病）。
 /// 这里只报**这一帧真的量到的**，贴合用同一把尺子。
-#[derive(Clone, Copy, Debug)]
+/// 改名弹窗的跨帧状态。
+///
+/// `buffer` 是用户正在敲的文本；`focus_requested` 保证输入框只在**进入那一帧**
+/// 抢一次焦点（每帧都抢会把点击吃掉）。
+struct RenameState {
+    session_id: String,
+    buffer: String,
+    focus_requested: bool,
+}
+
+/// 这一帧改名编辑的结局（由 `draw_row` 带出，`App::ui` 落盘）。
+#[derive(Clone, Debug)]
+enum RenameAction {
+    Commit { session_id: String, text: String },
+    Cancel,
+}
+
+#[derive(Clone, Debug)]
 struct PanelFit {
     /// 内容区顶 → 第一条会话顶（顶栏 + 分隔线 + `HEADER_GAP`）。
     header_h: f32,
@@ -2194,6 +2271,11 @@ struct PanelFit {
     empty_h: f32,
     /// 这一帧内容区的高度（`ui.max_rect().height()`，不含面板内边距）。
     available_h: f32,
+    /// 这一帧被**双击**的会话（用户 2026-11-30：双击行改会话名）。
+    /// `None` = 没有双击；不参与自动贴合的算账。
+    double_clicked: Option<String>,
+    /// 这一帧改名编辑的结局（Enter / Esc）。
+    rename_action: Option<RenameAction>,
 }
 
 impl PanelFit {
@@ -2234,6 +2316,7 @@ fn draw_panel(
     ledger: &usage::LedgerView,
     first_scan_done: bool,
     cfg: &config::Config,
+    renaming: &mut Option<RenameState>,
 ) -> PanelFit {
     // 纵向空隙**全部显式给**（每处 `add_space`），把 egui 的隐式 `item_spacing.y` 清零。
     //
@@ -2256,26 +2339,41 @@ fn draw_panel(
     //
     // 2026-11-24：出现 dsh 会话时，顶栏要把两个来源分开数（用户："要分开，这样我才知道
     // 哪个是哪个"）。只有 Claude 时**逐字保持原文案**（方案 §8 验收第 2 条）。
-    let dsh_count = rows.iter().filter(|r| r.is_dsh).count();
-    let claude_count = rows.len() - dsh_count;
-    let mut header = if dsh_count > 0 {
+    let hermes_count = rows
+        .iter()
+        .filter(|r| r.source == view::Source::Hermes)
+        .count();
+    let dsh_count = rows
+        .iter()
+        .filter(|r| r.source == view::Source::Dsh)
+        .count();
+    let claude_count = rows.len() - dsh_count - hermes_count;
+    let mut header = if dsh_count + hermes_count > 0 {
         "● 会话".to_owned()
     } else {
         "● claude 会话".to_owned()
     };
     if first_scan_done {
-        if dsh_count > 0 {
-            header.push_str(&format!(
-                " · {} 个（claude {} · dsh {}）",
-                rows.len(),
-                claude_count,
-                dsh_count
-            ));
+        if dsh_count + hermes_count > 0 {
+            // 用户 2026-11-30 裁定："不恒定，根据实际情况调整" —— 括号里**只列真的
+            // 存在的来源**，顺序与界面段序一致（hermes → claude → dsh）。
+            let mut parts: Vec<String> = Vec::new();
+            if hermes_count > 0 {
+                parts.push(format!("hermes {hermes_count}"));
+            }
+            if claude_count > 0 {
+                parts.push(format!("claude {claude_count}"));
+            }
+            if dsh_count > 0 {
+                parts.push(format!("dsh {dsh_count}"));
+            }
+            header.push_str(&format!(" · {} 个（{}）", rows.len(), parts.join(" · ")));
         } else {
             header.push_str(&format!(" · {} 个", rows.len()));
         }
     }
-    if ledger.day().is_some() {
+    // 账本只扫 Claude 转录：没有任何 Claude 行时 `全部 0` 是把"没有数据"写成"今天没用"。
+    if ledger.day().is_some() && claude_count > 0 {
         header.push_str(&format!(" · 全部 {}", usage::fmt_tokens(ledger.total)));
     }
     ui.label(
@@ -2299,7 +2397,7 @@ fn draw_panel(
     // "头部"的一部分 —— 自动贴合会自动把它算进去，`PanelFit` 一个字段都不用加。
     if bands {
         if let Some(first) = rows.first() {
-            section_band(ui, if first.is_dsh { "dsh" } else { "claude" });
+            section_band(ui, first.source.label());
             ui.add_space(SECTION_BAND_BOTTOM_GAP);
         }
     }
@@ -2319,12 +2417,14 @@ fn draw_panel(
         + ROW_LINE_GAP
         + text_height(ui, CONTEXT_SIZE, egui::FontFamily::Proportional);
     let row_advance = one_row_h + ROW_BOTTOM_GAP + EXTRA_ROW_GAP;
-    let metrics = PanelFit {
+    let mut metrics = PanelFit {
         header_h,
         row_h: one_row_h,
         row_advance,
         empty_h: text_height(ui, STATE_SIZE, egui::FontFamily::Proportional),
         available_h: ui.max_rect().height(),
+        double_clicked: None,
+        rename_action: None,
     };
 
     if rows.is_empty() {
@@ -2360,6 +2460,7 @@ fn draw_panel(
         (((bottom - start_y - one_row_h) / row_advance).floor() + 1.0) as usize
     };
     let colors = colors_for_display(&rows, &assign_colors(&rows), fit);
+    let mut double_clicked: Option<String> = None;
     for (i, row) in rows.iter().enumerate() {
         // **装不下就整个不画，不画半条。**（用户 2026-09-17："里面的文字排版自动跟随大小变化"）
         //
@@ -2369,19 +2470,45 @@ fn draw_panel(
         if ui.cursor().min.y + one_row_h > ui.max_rect().bottom() {
             break;
         }
-        // 分区边界：最后一条 Claude 行之后、第一条 dsh 行之前，把那条普通分隔线
-        // 换成带「dsh」小字的标题线。**只有当下一行也真的画得下时**才换 ——
-        // 否则会出现一条写着 dsh、底下却没有 dsh 行的线。只有一个来源时分界不存在。
-        let boundary = bands && i + 1 < rows.len() && i + 1 < fit && rows[i + 1].is_dsh && !row.is_dsh;
-        draw_row(
+        // 分区边界：来源变更处把普通分隔线换成带来源小字的标题线。**只有当下一行
+        // 也真的画得下时**才换 —— 否则会出现一条写着来源、底下却没有对应行的线。
+        // 只有一个来源时分界不存在（`bands` 为假）。
+        let boundary_label = (bands
+            && i + 1 < rows.len()
+            && i + 1 < fit
+            && rows[i + 1].source != row.source)
+            .then(|| rows[i + 1].source.label());
+        let row_top = ui.cursor().min.y;
+        let row_rename = renaming
+            .as_mut()
+            .filter(|state| state.session_id == row.session_id);
+        if let Some(action) = draw_row(
             ui,
             row,
             ledger,
             colors.get(i).copied().unwrap_or_else(|| hash_color(&row.session_id)),
             cfg,
-            boundary.then_some("dsh"),
+            boundary_label,
+            row_rename,
+        ) {
+            metrics.rename_action = Some(action);
+        }
+        // 双击整行 = 改名入口（用户 2026-11-30）。交互区在**画完之后**登记：
+        // 行的几何只有画完才知道，而 egui 允许同一帧内对已画矩形取响应。
+        let row_rect = egui::Rect::from_min_max(
+            egui::pos2(ui.max_rect().left(), row_top),
+            egui::pos2(ui.max_rect().right(), ui.cursor().min.y),
         );
+        let response = ui.interact(
+            row_rect,
+            egui::Id::new(("hud-rename", row.session_id.as_str())),
+            egui::Sense::click(),
+        );
+        if response.double_clicked() {
+            double_clicked = Some(row.session_id.clone());
+        }
     }
+    metrics.double_clicked = double_clicked;
     metrics
 }
 
@@ -2459,6 +2586,12 @@ struct App {
     /// 拿不到，所以从 `run()` 挪到了第一帧。`outer_rect` 还拿不到时保持 `false`，
     /// 下一帧再试。
     startup_clamped: bool,
+
+    /// 会话名覆盖表（`%APPDATA%\claude-hud\names.json`）。渲染前应用到行上，
+    /// 优先级高于转录标题 / 状态文件里的 `display_name` / 文件夹名。
+    names: names::Names,
+    /// 正在改名的会话（双击行进入；见 [`RenameState`]）。
+    renaming: Option<RenameState>,
 }
 
 impl App {
@@ -2726,6 +2859,9 @@ impl eframe::App for App {
             .lock()
             .map(|r| r.clone())
             .unwrap_or_default();
+        // 用户改过的名字**在渲染前**盖上去：优先级高于转录标题 / `display_name` / 文件夹名。
+        let mut rows = snap.rows;
+        names::apply(&mut rows, &self.names);
 
         // 启动时**先**把窗口夹回可见桌面（要 `pixels_per_point`，而窗口建好之前拿不到，
         // 所以这一步从 `run()` 挪到了这里；见 `clamp_startup_position`）。
@@ -2761,17 +2897,70 @@ impl eframe::App for App {
                 );
                 metrics = Some(draw_panel(
                     ui,
-                    &snap.rows,
+                    &rows,
                     &snap.ledger,
                     snap.first_scan_done,
                     &self.cfg,
+                    &mut self.renaming,
                 ));
             });
+
+        // 改名结局（Enter / Esc）先处理：编辑控件在面板里，结局由 `draw_panel` 带出。
+        if let Some(action) = metrics.as_mut().and_then(|m| m.rename_action.take()) {
+            match action {
+                RenameAction::Cancel => self.renaming = None,
+                RenameAction::Commit { session_id, text } => {
+                    // 用户只是按了 Enter、没改字：不要凭空造一条覆盖（否则会把
+                    // Claude 后续生成的标题永久钉死在旧名字上）。
+                    let unchanged = rows
+                        .iter()
+                        .find(|r| r.session_id == session_id)
+                        .map(|r| r.name == text)
+                        .unwrap_or(false);
+                    if unchanged {
+                        self.renaming = None;
+                    } else {
+                        diag_log(&format!(
+                            "rename commit id={session_id} chars={} dir={}",
+                            text.chars().count(),
+                            paths::real_names_dir().display()
+                        ));
+                        if names::set(&mut self.names, &session_id, &text) {
+                            // 写盘失败不打扰用户：内存里的覆盖仍在本进程生效；
+                            // 下次启动会回到默认名。失败原因写诊断日志（默认关闭）。
+                            match names::save_to(&paths::real_names_dir(), &self.names) {
+                                Ok(()) => diag_log("rename saved"),
+                                Err(e) => diag_log(&format!("改名写盘失败：{e}")),
+                            }
+                        } else {
+                            diag_log("rename set returned false");
+                        }
+                        self.renaming = None;
+                    }
+                }
+            }
+        }
+
+        // 双击某一行 = 进入改名（用户 2026-11-30）。预填**当前显示的名字**，
+        // 留空提交即恢复默认。
+        if let Some(hit) = metrics.as_ref().and_then(|m| m.double_clicked.clone()) {
+            let current = rows
+                .iter()
+                .find(|r| r.session_id == hit)
+                .map(|r| r.name.clone())
+                .unwrap_or_default();
+            self.renaming = Some(RenameState {
+                session_id: hit,
+                buffer: current,
+                focus_requested: false,
+            });
+        }
+
         // 画完再贴合：用的正是这一帧量到的行高与顶栏高度（见 `PanelFit`）。
         if let Some(metrics) = metrics {
             self.auto_fit(
                 ui.ctx(),
-                snap.rows.len(),
+                rows.len(),
                 snap.first_scan_done,
                 &metrics,
                 &monitor_at,
@@ -3167,13 +3356,26 @@ mod tests {
     }
 
     fn write_heartbeat(root: &Path, at: i64) {
+        write_named_heartbeat(root, "dsh-bridge.json", at, 1);
+    }
+
+    fn write_named_heartbeat(root: &Path, file: &str, at: i64, contract: i64) {
         std::fs::write(
-            root.join("dsh-bridge.json"),
+            root.join(file),
             format!(
-                r#"{{"contract":1,"version":"1.0.5","pid":1,"heartbeat_at":{at},"sessions":1}}"#
+                r#"{{"contract":{contract},"version":"1.0.5","pid":1,"heartbeat_at":{at},"sessions":1}}"#
             ),
         )
         .unwrap();
+    }
+
+    fn hermes_session(id: &str) -> SessionState {
+        let mut s = session_state(id, Path::new("nope.jsonl"), None, None, None);
+        s.provider = Some(state::PROVIDER_HERMES.into());
+        s.transcript_path = None;
+        s.context_tokens = Some(300_000);
+        s.context_limit = Some(1_048_576);
+        s
     }
 
     #[test]
@@ -3242,6 +3444,107 @@ mod tests {
         );
         assert_eq!(rows.len(), 1, "dsh 行被摘掉，Claude 行必须留下：{rows:?}");
         assert_eq!(rows[0].session_id, "claude-1");
+    }
+
+    // ---- Hermes 桥接心跳（方案 §4.2）：与 dsh 同一段代码、各自一个文件 ----------
+
+    #[test]
+    fn hermes_rows_are_hidden_once_its_own_heartbeat_goes_stale() {
+        let root = tempdir("hermeshb");
+        let sessions = root.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        crate::state::save_atomic(&sessions, &hermes_session("local-1")).unwrap();
+        write_named_heartbeat(&root, "hermes-bridge.json", 10_000, 1);
+        let cfg = config::Config::default();
+
+        let mut deltas = HashMap::new();
+        let mut offsets = HashMap::new();
+        let mut streak = HashMap::new();
+
+        let rows = poll_once(&sessions, &mut deltas, &mut offsets, &mut streak, &cfg, 10_090);
+        assert_eq!(rows.len(), 1, "心跳仍在容忍范围内时必须画出来");
+        assert_eq!(rows[0].source, view::Source::Hermes);
+
+        let rows = poll_once(&sessions, &mut deltas, &mut offsets, &mut streak, &cfg, 10_091);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].host_gone, "心跳过期后必须显示「已退出」");
+
+        let rows = poll_once(&sessions, &mut deltas, &mut offsets, &mut streak, &cfg, 10_092);
+        assert!(rows.is_empty(), "连续两轮确认后必须移除 Hermes 行");
+    }
+
+    #[test]
+    fn a_hermes_row_without_any_heartbeat_is_dropped_on_first_sight() {
+        let root = tempdir("hermesnohb");
+        let sessions = root.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        crate::state::save_atomic(&sessions, &hermes_session("local-1")).unwrap();
+
+        let rows = poll_once(
+            &sessions,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &config::Config::default(),
+            5_000,
+        );
+        assert!(rows.is_empty(), "从未显示过的 Hermes 残骸不许闪一下");
+    }
+
+    /// 两个桥接的存活**互不相干**：dsh 心跳过期只摘 dsh 行，Hermes 行照旧。
+    #[test]
+    fn a_stale_dsh_heartbeat_does_not_touch_hermes_rows() {
+        let root = tempdir("mixedbridge");
+        let sessions = root.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        crate::state::save_atomic(&sessions, &dsh_session("session-1")).unwrap();
+        crate::state::save_atomic(&sessions, &hermes_session("local-1")).unwrap();
+        write_named_heartbeat(&root, "dsh-bridge.json", 5_000, 1);
+        write_named_heartbeat(&root, "hermes-bridge.json", 5_000, 1);
+
+        let mut deltas = HashMap::new();
+        let mut offsets = HashMap::new();
+        let mut streak = HashMap::new();
+        // 第一轮两个桥接都活着：两行都要画（`dead_streak` 的宽限只给画过的行，
+        // 一上来就判死的话第一帧根本不会画，这条测试就看不到"谁被摘掉"）。
+        let rows = poll_once(&sessions, &mut deltas, &mut offsets, &mut streak, &config::Config::default(), 5_000);
+        assert_eq!(rows.len(), 2, "两个桥接都活着时两条都在：{rows:?}");
+
+        // 时间前进 100 秒：dsh 心跳过期，Hermes 心跳被刷新（只写它自己的文件）。
+        write_named_heartbeat(&root, "hermes-bridge.json", 5_100, 1);
+        let rows = poll_once(&sessions, &mut deltas, &mut offsets, &mut streak, &config::Config::default(), 5_100);
+        assert_eq!(rows.len(), 2, "两条都还在（dsh 这轮标已退出）：{rows:?}");
+        let dsh = rows.iter().find(|r| r.source == view::Source::Dsh).unwrap();
+        let hermes = rows
+            .iter()
+            .find(|r| r.source == view::Source::Hermes)
+            .unwrap();
+        assert!(dsh.host_gone, "dsh 心跳过期 ⇒ dsh 行标已退出");
+        assert!(!hermes.host_gone, "Hermes 心跳新鲜 ⇒ 它的行不受牵连");
+
+        let rows = poll_once(&sessions, &mut deltas, &mut offsets, &mut streak, &config::Config::default(), 5_101);
+        assert_eq!(rows.len(), 1, "dsh 行第二轮移除，Hermes 行留下：{rows:?}");
+        assert_eq!(rows[0].source, view::Source::Hermes);
+    }
+
+    /// 契约版本不匹配 ⇒ 按桥接不可用处理（字段语义可能已变，没有资格按老口径解释）。
+    #[test]
+    fn a_bridge_contract_mismatch_hides_its_rows() {
+        let root = tempdir("hermescontract");
+        let sessions = root.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        crate::state::save_atomic(&sessions, &hermes_session("local-1")).unwrap();
+        write_named_heartbeat(&root, "hermes-bridge.json", 5_000, 2);
+
+        let rows = poll_once(
+            &sessions,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &config::Config::default(),
+            5_000,
+        );
+        assert!(rows.is_empty(), "contract != 1 的桥接写出的行不许显示");
     }
 
     // ---- 选字体（本任务唯一"必须单测"的纯逻辑）--------------------------------
@@ -3518,7 +3821,7 @@ mod tests {
             let mut full = ctx.run_ui(raw, |ui| {
                 egui::CentralPanel::default().frame(panel_frame()).show(ui, |ui| {
                     handle_window_drag(ui, &mut resizing, &src, monitor_at, &|| true); // ← 与 `App::ui` 同一个调用点、同一层
-                    draw_panel(ui, &[], &usage::LedgerView::default(), true, &config::Config::default());
+                    draw_panel(ui, &[], &usage::LedgerView::default(), true, &config::Config::default(), &mut None);
                 });
             });
             full.textures_delta.clear();
@@ -3629,6 +3932,7 @@ mod tests {
                             &usage::LedgerView::default(),
                             true,
                             &config::Config::default(),
+                            &mut None,
                         );
                     });
             });
@@ -3713,7 +4017,7 @@ mod tests {
                         .frame(panel_frame())
                         .show(ui, |ui| {
                             handle_window_drag(ui, &mut resizing, &src, &desktop(), &|| true);
-                            draw_panel(ui, &[], &usage::LedgerView::default(), true, &config::Config::default());
+                            draw_panel(ui, &[], &usage::LedgerView::default(), true, &config::Config::default(), &mut None);
                         });
                 });
                 full.textures_delta.clear();
@@ -4030,6 +4334,8 @@ mod tests {
             row_advance: 94.0,
             empty_h: 12.0,
             available_h: 364.0, // 380 − 面板上下内边距 16
+            double_clicked: None,
+            rename_action: None,
         }
     }
 
@@ -4047,6 +4353,8 @@ mod tests {
             last_ppp: None,
             geom_diag: None,
             startup_clamped: false,
+            names: names::Names::new(),
+            renaming: None,
         }
     }
 
@@ -4123,6 +4431,7 @@ mod tests {
             true,
             None,
             &config::Config::default(),
+            &mut None,
         );
         assert!(fit.row_h > 0.0 && fit.row_advance > fit.row_h);
         // 默认窗就是按"四条刚好装下"定的：四条不该要求长高，第五条必须要求长高。
@@ -4241,7 +4550,11 @@ mod tests {
                 let mut r = row(&format!("会话{i}"), State::Done, 10 * (i + 1));
                 r.context_pct = Some(0.1 * (i + 1) as f32);
                 r.session_id = format!("s{i}");
-                r.is_dsh = i == 3;
+                r.source = if i == 3 {
+                    view::Source::Dsh
+                } else {
+                    view::Source::Claude
+                };
                 r
             })
             .collect();
@@ -4481,7 +4794,7 @@ mod tests {
             let mut full = ctx.run_ui(raw, |ui| {
                 egui::CentralPanel::default().frame(panel_frame()).show(ui, |ui| {
                     handle_window_drag(ui, &mut resizing, &|| Some(egui::Vec2::ZERO), &desktop(), &|| true);
-                    draw_panel(ui, &[], &usage::LedgerView::default(), true, &config::Config::default());
+                    draw_panel(ui, &[], &usage::LedgerView::default(), true, &config::Config::default(), &mut None);
                 });
             });
             full.textures_delta.clear();
@@ -4645,7 +4958,7 @@ mod tests {
     fn row(name: &str, state: State, elapsed: i64) -> view::Row {
         view::Row {
             session_id: "s1".into(),
-            is_dsh: false,
+            source: view::Source::Claude,
             name: name.into(),
             state,
             elapsed_secs: elapsed,
@@ -4775,7 +5088,7 @@ mod tests {
         theme: Option<egui::Theme>,
         cfg: &config::Config,
     ) -> Vec<egui::Shape> {
-        run_frame_capture(rows, width, height, ledger, first_scan_done, theme, cfg).0
+        run_frame_capture(rows, width, height, ledger, first_scan_done, theme, cfg, &mut None).0
     }
 
     /// 与 [`run_frame_full`] 同一个实现，额外把这一帧量到的 [`PanelFit`] 带回来
@@ -4788,6 +5101,7 @@ mod tests {
         first_scan_done: bool,
         theme: Option<egui::Theme>,
         cfg: &config::Config,
+        renaming: &mut Option<RenameState>,
     ) -> (Vec<egui::Shape>, PanelFit) {
         let cjk = pick_font(&font_candidates()).map(|(_, bytes)| bytes);
         let ctx = ctx_with_fonts(build_font_definitions(cjk));
@@ -4812,7 +5126,7 @@ mod tests {
                     // 夹具默认传一本**空账本**（`total = 0`、`day = None`）——
                     // 于是顶栏不写"全部 N"，行尾都是 `0`。要测 token 显示的用例
                     // 走 `run_frame_with_ledger`。
-                    metrics = Some(draw_panel(ui, rows, ledger, first_scan_done, cfg));
+                    metrics = Some(draw_panel(ui, rows, ledger, first_scan_done, cfg, renaming));
                 });
         });
         full.textures_delta.clear(); // 不 clear 会 panic（见拖拽用例的注释）
@@ -4858,6 +5172,7 @@ mod tests {
                         &usage::LedgerView::default(),
                         true,
                         &config::Config::default(),
+                        &mut None,
                     ));
                 });
         });
@@ -6018,7 +6333,7 @@ mod tests {
                         .frame(panel_frame())
                         .show(ui, |ui| {
                             handle_window_drag(ui, &mut dragging, &src, &desktop(), &|| true);
-                            draw_panel(ui, &[], &usage::LedgerView::default(), true, &config::Config::default());
+                            draw_panel(ui, &[], &usage::LedgerView::default(), true, &config::Config::default(), &mut None);
                         });
                 });
                 full.textures_delta.clear();
@@ -6118,7 +6433,7 @@ mod tests {
                         .frame(panel_frame())
                         .show(ui, |ui| {
                             handle_window_drag(ui, &mut dragging, &src, &desktop(), &button);
-                            draw_panel(ui, &[], &usage::LedgerView::default(), true, &config::Config::default());
+                            draw_panel(ui, &[], &usage::LedgerView::default(), true, &config::Config::default(), &mut None);
                         });
                 });
                 full.textures_delta.clear();
@@ -6428,7 +6743,7 @@ mod tests {
         c.session_id = "c1".into();
         let mut d = row("dsh 会话", State::Working, 20);
         d.session_id = "session-1".into();
-        d.is_dsh = true;
+        d.source = view::Source::Dsh;
 
         let shapes = run_frame_sized(&[c, d], 320.0, 420.0, &config::Config::default());
         let texts: Vec<String> = drawn_texts(&shapes).into_iter().map(|(t, _, _)| t).collect();
@@ -6456,7 +6771,7 @@ mod tests {
         c.session_id = "c1".into();
         let mut d = row("dsh 会话", State::Working, 20);
         d.session_id = "session-1".into();
-        d.is_dsh = true;
+        d.source = view::Source::Dsh;
         let shapes = run_frame_sized(&[c, d], 320.0, 420.0, &config::Config::default());
         let bands = shapes
             .iter()
@@ -6490,7 +6805,7 @@ mod tests {
     fn only_dsh_rows_draw_no_band() {
         let mut d = row("dsh 会话", State::Working, 10);
         d.session_id = "session-1".into();
-        d.is_dsh = true;
+        d.source = view::Source::Dsh;
         let shapes = run_frame_sized(&[d], 320.0, 300.0, &config::Config::default());
         let texts: Vec<String> = drawn_texts(&shapes).into_iter().map(|(t, _, _)| t).collect();
         assert!(
@@ -6499,8 +6814,144 @@ mod tests {
         );
         assert_eq!(band_fill_rects(&shapes), 0, "灰底必须一块都没有");
         assert!(
-            texts.iter().any(|t| t == "● 会话 · 1 个（claude 0 · dsh 1）"),
-            "没有灰条时顶栏的计数是唯一区分来源的地方：{texts:?}"
+            texts.iter().any(|t| t == "● 会话 · 1 个（dsh 1）"),
+            "没有灰条时顶栏的计数是唯一区分来源的地方；零来源不列（2026-11-30 裁定）：{texts:?}"
+        );
+    }
+
+    /// 三个来源：三条分区条（claude / dsh / hermes），顶栏只列真实存在的来源。
+    #[test]
+    fn three_sources_draw_three_bands_and_count_each_present_source() {
+        let mut c = row("Claude 会话", State::Working, 10);
+        c.session_id = "c1".into();
+        let mut d = row("dsh 会话", State::Working, 20);
+        d.session_id = "session-1".into();
+        d.source = view::Source::Dsh;
+        let mut h = row("Hermes 会话", State::Done, 30);
+        h.session_id = "local-1".into();
+        h.source = view::Source::Hermes;
+
+        // 段序就是 view 的排序：Hermes → Claude → dsh。
+        let shapes = run_frame_sized(&[h, c, d], 320.0, 520.0, &config::Config::default());
+        let texts: Vec<String> = drawn_texts(&shapes).into_iter().map(|(t, _, _)| t).collect();
+        for label in ["claude", "dsh", "hermes"] {
+            assert!(
+                texts.iter().any(|t| t == label),
+                "缺少 {label} 分区条：{texts:?}"
+            );
+        }
+        assert_eq!(band_fill_rects(&shapes), 3, "三个来源各一块灰底");
+        assert!(
+            texts.iter().position(|t| t == "hermes")
+                < texts.iter().position(|t| t == "claude"),
+            "Hermes 段必须画在最上面（用户 2026-11-30）：{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "● 会话 · 3 个（hermes 1 · claude 1 · dsh 1）"),
+            "三个来源都要计数，顺序与段序一致：{texts:?}"
+        );
+    }
+
+    /// 改名模式：会名原位换成输入框（用户 2026-11-30）。不弹窗 —— 弹窗在这套
+    /// eframe 的根 Ui 上收不到鼠标点击（真机实测），编辑控件必须画在面板层里。
+    #[test]
+    fn a_renaming_row_shows_the_edit_buffer_instead_of_the_name() {
+        let mut r = row("原名", State::Working, 10);
+        r.session_id = "s1".into();
+        let mut renaming = Some(RenameState {
+            session_id: "s1".into(),
+            buffer: "新名字".into(),
+            focus_requested: true,
+        });
+        let (shapes, fit) = run_frame_capture(
+            &[r],
+            360.0,
+            300.0,
+            &usage::LedgerView::default(),
+            true,
+            None,
+            &config::Config::default(),
+            &mut renaming,
+        );
+        let texts: Vec<String> = drawn_texts(&shapes).into_iter().map(|(t, _, _)| t).collect();
+        assert!(texts.iter().any(|t| t == "新名字"), "输入框内容必须画出来：{texts:?}");
+        assert!(!texts.iter().any(|t| t == "原名"), "编辑中不再画原名");
+        assert!(fit.rename_action.is_none(), "没有按键时不许产生提交/取消");
+    }
+
+    /// 账本里没有 Hermes 的条目 ⇒ 不许画 `0`（那会把"不知道"说成"今天一次没用"）。
+    /// Claude 行的 0 是真值，必须照旧画 —— 反向对照在同一用例里。
+    #[test]
+    fn a_non_claude_row_does_not_print_an_unknown_token_count_as_zero() {
+        let mut h = row("Hermes 会话", State::Done, 10);
+        h.session_id = "local-1".into();
+        h.source = view::Source::Hermes;
+        h.context_pct = Some(0.01);
+        let texts: Vec<String> = drawn_texts(&run_frame_sized(
+            &[h],
+            320.0,
+            300.0,
+            &config::Config::default(),
+        ))
+        .into_iter()
+        .map(|(t, _, _)| t)
+        .collect();
+        assert!(
+            !texts.iter().any(|t| t == "0"),
+            "Hermes 行不许出现裸的 0：{texts:?}"
+        );
+
+        // 对照：Claude 行当天没用量时仍然写 0（用户 2026-09-16 的口径）。
+        let texts: Vec<String> = drawn_texts(&run_frame_sized(
+            &[row("Claude 会话", State::Done, 10)],
+            320.0,
+            300.0,
+            &config::Config::default(),
+        ))
+        .into_iter()
+        .map(|(t, _, _)| t)
+        .collect();
+        assert!(
+            texts.iter().any(|t| t == "0"),
+            "Claude 行的 0 是真值，必须保留：{texts:?}"
+        );
+    }
+
+    /// 没有任何 Claude 行时不写「全部 N」：账本只扫 Claude 转录，那个 0 是"没有数据"。
+    #[test]
+    fn no_claude_total_is_shown_when_only_non_claude_rows_are_visible() {
+        let mut h = row("Hermes 会话", State::Working, 10);
+        h.session_id = "local-1".into();
+        h.source = view::Source::Hermes;
+        let ledger = ledger_with("claude-other", 72_000_000);
+        let shapes = run_frame_sized_with_ledger(
+            &[h],
+            320.0,
+            300.0,
+            &ledger.view(),
+            &config::Config::default(),
+        );
+        let texts: Vec<String> = drawn_texts(&shapes).into_iter().map(|(t, _, _)| t).collect();
+        assert!(
+            !texts.iter().any(|t| t.contains("全部")),
+            "没有 Claude 行时不许写「全部 0」：{texts:?}"
+        );
+    }
+
+    /// 只有 hermes 时不画灰条；顶栏只写 hermes 一项（用户 2026-11-30："不恒定"）。
+    #[test]
+    fn only_hermes_rows_draw_no_band_and_count_only_hermes() {
+        let mut h = row("Hermes 会话", State::Working, 10);
+        h.session_id = "local-1".into();
+        h.source = view::Source::Hermes;
+        let shapes = run_frame_sized(&[h], 320.0, 300.0, &config::Config::default());
+        let texts: Vec<String> = drawn_texts(&shapes).into_iter().map(|(t, _, _)| t).collect();
+        assert_eq!(band_fill_rects(&shapes), 0, "只有 hermes 时不画灰底");
+        assert!(
+            texts.iter().any(|t| t == "● 会话 · 1 个（hermes 1）"),
+            "只列存在的来源：{texts:?}"
         );
     }
 
@@ -7121,7 +7572,7 @@ mod tests {
         // 两个来源都在时，顶栏与第一条会话之间多出那条 20pt 的 `claude` 灰条：
         // 16（`HEADER_GAP`）+ 20（条高）+ 12（条下空隙）= **48**。
         let mut dsh_row = row("DDD", State::Done, 30);
-        dsh_row.is_dsh = true;
+        dsh_row.source = view::Source::Dsh;
         let banded = run_frame_sized(
             &[row("AAA", State::Done, 10), dsh_row],
             320.0,

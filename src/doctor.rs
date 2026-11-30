@@ -406,6 +406,83 @@ pub fn recent_transcript_lines(projects_dir: &Path, max_files: usize) -> Vec<Str
 }
 
 /// 跑全部检查。样本取最近 40 份转录（含子代理）—— 再多就慢了，再少可能取样不到通知。
+/// 数一数状态目录里某个 provider 写了多少条会话。
+fn count_provider_rows(sessions_dir: &Path, provider: &str) -> usize {
+    let Ok(entries) = std::fs::read_dir(sessions_dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .filter_map(|t| serde_json::from_str::<Value>(&t).ok())
+        .filter(|v| v.get("provider").and_then(|x| x.as_str()) == Some(provider))
+        .count()
+}
+
+/// 桥接的安装 / 存活 / 契约版本三件事，一次量完。
+///
+/// 口径与界面一致（`ui::bridge_alive`）：心跳缺失 / 超过 90 秒 / `contract != 1`
+/// 都算"桥接不可用"。**没有行、也没有心跳**只说"没用或没装"，不报失效 ——
+/// 一台从不使用 dsh 的机器不该被自检骂。
+fn check_bridge(
+    sessions_dir: &Path,
+    provider: &str,
+    heartbeat_name: &str,
+    label: &str,
+) -> Finding {
+    let rows = count_provider_rows(sessions_dir, provider);
+    let heartbeat = sessions_dir.parent().map(|p| p.join(heartbeat_name));
+    let parsed = heartbeat
+        .as_ref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let now = chrono::Local::now().timestamp();
+
+    let Some(value) = parsed else {
+        return if rows == 0 {
+            Finding::ok(
+                format!("{label} 桥接：没有使用痕迹"),
+                "没有状态文件，也没有心跳 —— 未安装或当前没有在跑。",
+            )
+        } else {
+            Finding::bad(
+                format!("{label} 桥接的心跳文件不存在"),
+                format!("盘上有 {rows} 条 {label} 行，但没有心跳；这些行会被界面判为已退出。"),
+            )
+        };
+    };
+
+    let contract = value.get("contract").and_then(|x| x.as_i64());
+    let at = value.get("heartbeat_at").and_then(|x| x.as_i64());
+    let version = value
+        .get("version")
+        .and_then(|x| x.as_str())
+        .unwrap_or("未知");
+    let age = at.map(|a| now - a);
+
+    match (contract, age) {
+        (Some(c), _) if c != 1 => Finding::bad(
+            format!("{label} 桥接的契约版本不兼容（contract={c}）"),
+            format!("本挂件只认 contract=1；版本 {version} 写出的行语义可能已变。"),
+        ),
+        (Some(1), Some(age)) if age <= 90 => Finding::ok(
+            format!("{label} 桥接存活"),
+            format!("心跳 {age} 秒前；版本 {version}；{rows} 条状态文件。"),
+        ),
+        (Some(1), Some(age)) => Finding::bad(
+            format!("{label} 桥接心跳已过期 {age} 秒"),
+            format!(
+                "超过 90 秒即判不可用；{rows} 条 {label} 行会显示「已退出」并被移除。检查 Hermes/dsh 是否在运行、插件是否被禁用。"
+            ),
+        ),
+        _ => Finding::bad(
+            format!("{label} 桥接的心跳文件读不懂"),
+            format!("缺少 contract 或 heartbeat_at；版本 {version}。"),
+        ),
+    }
+}
+
 pub fn run(sample_files: usize) -> Vec<Finding> {
     let lines = recent_transcript_lines(&crate::paths::real_projects_dir(), sample_files);
     vec![
@@ -415,6 +492,18 @@ pub fn run(sample_files: usize) -> Vec<Finding> {
         check_launch_ack_wording(&lines),
         check_usage_fields(&lines),
         check_today_tokens(&crate::paths::real_projects_dir()),
+        check_bridge(
+            &crate::paths::real_sessions_dir(),
+            crate::state::PROVIDER_DSH,
+            "dsh-bridge.json",
+            "DeepSeek Harness",
+        ),
+        check_bridge(
+            &crate::paths::real_sessions_dir(),
+            crate::state::PROVIDER_HERMES,
+            "hermes-bridge.json",
+            "Hermes",
+        ),
     ]
 }
 
@@ -430,6 +519,72 @@ mod tests {
             "content": format!("<task-notification>\n<tool-use-id>{tool_use_id}</tool-use-id>\n<status>completed</status>\n</task-notification>")
         })
         .to_string()
+    }
+
+    // ---- 桥接自检（dsh / Hermes 共用同一段） ---------------------------------
+
+    fn bridge_dir(tag: &str) -> crate::testtmp::TempDir {
+        let d = crate::testtmp::TempDir::new("doctor", tag);
+        std::fs::create_dir_all(d.join("sessions")).unwrap();
+        d
+    }
+
+    fn write_row(d: &Path, id: &str, provider: &str) {
+        std::fs::write(
+            d.join("sessions").join(format!("{id}.json")),
+            format!(r#"{{"session_id":"{id}","provider":"{provider}","state":"working"}}"#),
+        )
+        .unwrap();
+    }
+
+    fn write_hb(d: &Path, name: &str, at: i64, contract: i64) {
+        std::fs::write(
+            d.join(name),
+            format!(
+                r#"{{"contract":{contract},"version":"1.0.0","pid":1,"heartbeat_at":{at},"sessions":1}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_missing_bridge_with_no_rows_is_not_a_failure() {
+        let d = bridge_dir("bridgenone");
+        let f = check_bridge(&d.join("sessions"), "hermes", "hermes-bridge.json", "Hermes");
+        assert_eq!(f.level, Level::Ok, "{f:?}");
+    }
+
+    #[test]
+    fn rows_without_a_heartbeat_are_a_failure() {
+        let d = bridge_dir("bridgenohb");
+        write_row(&d, "local-1", "hermes");
+        let f = check_bridge(&d.join("sessions"), "hermes", "hermes-bridge.json", "Hermes");
+        assert_eq!(f.level, Level::Bad, "{f:?}");
+        assert!(f.detail.contains("1 条"), "{f:?}");
+    }
+
+    #[test]
+    fn a_fresh_heartbeat_is_ok_and_a_stale_one_is_not() {
+        let d = bridge_dir("bridgeage");
+        write_row(&d, "local-1", "hermes");
+        let now = chrono::Local::now().timestamp();
+        write_hb(&d, "hermes-bridge.json", now - 5, 1);
+        let f = check_bridge(&d.join("sessions"), "hermes", "hermes-bridge.json", "Hermes");
+        assert_eq!(f.level, Level::Ok, "{f:?}");
+
+        write_hb(&d, "hermes-bridge.json", now - 300, 1);
+        let f = check_bridge(&d.join("sessions"), "hermes", "hermes-bridge.json", "Hermes");
+        assert_eq!(f.level, Level::Bad, "过期 300 秒必须报失效：{f:?}");
+    }
+
+    #[test]
+    fn a_contract_mismatch_is_a_failure_even_when_fresh() {
+        let d = bridge_dir("bridgecontract");
+        let now = chrono::Local::now().timestamp();
+        write_hb(&d, "hermes-bridge.json", now, 2);
+        let f = check_bridge(&d.join("sessions"), "hermes", "hermes-bridge.json", "Hermes");
+        assert_eq!(f.level, Level::Bad, "{f:?}");
+        assert!(f.title.contains("contract=2"), "{f:?}");
     }
 
     #[test]

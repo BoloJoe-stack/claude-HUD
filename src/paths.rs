@@ -57,6 +57,15 @@ pub fn real_projects_dir() -> PathBuf {
 ///    没有这个覆盖，测试会依赖机器上的真实配置，不 hermetic。
 /// 2. pre-flight 裁定要求本任务**改用 `paths::config_path`**，消除此前两处内联
 ///    `.join("config.json")` 的重复（扫描已把它记为重复项）。
+/// 会话名覆盖表所在的目录（文件是其中的 `names.json`）。
+/// `CLAUDE_HUD_NAMES_DIR` 是集成/单测用的覆盖入口，生产路径不受影响。
+pub fn real_names_dir() -> PathBuf {
+    if let Some(over) = std::env::var_os("CLAUDE_HUD_NAMES_DIR") {
+        return PathBuf::from(over);
+    }
+    app_dir(&real_base())
+}
+
 pub fn real_config_path() -> PathBuf {
     if let Some(over) = std::env::var_os("CLAUDE_HUD_CONFIG_PATH") {
         return PathBuf::from(over);

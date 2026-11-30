@@ -1,9 +1,10 @@
 # claude-hud
 
 Windows 桌面常驻组件，用于同时查看多个并发 Claude Code 会话的运行状态：工作中、等待确认、
-完成、被打断、出错。可选地同时显示 DeepSeek Harness（dsh）的会话，两类会话分区陈列。
-数据来源限于本机文件，即 hook 写入的 `%APPDATA%\claude-hud\sessions\`、`~/.claude/` 下的
-转录，以及（安装桥接插件后）dsh 写入的同类状态文件；程序不进行网络通信。
+完成、被打断、出错。可选地同时显示 DeepSeek Harness（dsh）与 Hermes Agent 的会话，
+各来源分区陈列。数据来源限于本机文件，即 hook 写入的 `%APPDATA%\claude-hud\sessions\`、
+`~/.claude/` 下的转录，以及（安装桥接插件后）dsh / Hermes 写入的同类状态文件；
+程序不进行网络通信。
 
 ## 安装
 
@@ -20,14 +21,21 @@ Windows 桌面常驻组件，用于同时查看多个并发 Claude Code 会话�
    会话不会补发事件，挂件中不会显示。此后新开的会话正常显示。
 
 确认生效：顶栏显示 `● claude 会话 · N 个`，N 与实际会话数一致。若显示 `0 个` 或
-「没有活跃会话」，按「hook 未生效的排查」逐项核对。接入 dsh 后顶栏写作
-`● 会话 · N 个（claude A · dsh B）`。
+「没有活跃会话」，按「hook 未生效的排查」逐项核对。接入其他工具后顶栏写作
+`● 会话 · N 个（claude A · dsh B · hermes C）`，括号内只列当前实际存在的来源。
 
 | 命令 | 作用 |
 |---|---|
 | `claude-hud.exe --uninstall-hooks` | 卸载 hook |
-| `claude-hud.exe --doctor` | 自检 |
+| `claude-hud.exe --install-dsh-bridge` | 安装 DeepSeek Harness 桥接 |
+| `claude-hud.exe --uninstall-dsh-bridge` | 卸载 DeepSeek Harness 桥接 |
+| `claude-hud.exe --install-hermes-bridge` | 安装 Hermes 桥接（写入 WSL） |
+| `claude-hud.exe --uninstall-hermes-bridge` | 卸载 Hermes 桥接 |
+| `claude-hud.exe --doctor` | 自检（含两个桥接的心跳与契约版本） |
 | `claude-hud.exe --version` | 显示版本 |
+
+安装 / 卸载命令的说明文字写在标准输出；双击运行时（无控制台）改为弹框显示。
+桥接安装命令是幂等的，可重复执行。
 
 **注意**
 
@@ -55,16 +63,47 @@ dsh 是 Electron + Node 应用，没有可从进程外订阅的事件接口，�
 
 - **只显示当前在 dsh 中打开或在跑的会话**：判定来自 dsh 的会话列表（`agentAvailable` /
   `running`）；历史会话与从未打开的标签不会出现。
-- 两类会话**分区显示**：Claude 一律在前、dsh 一律在后，各有一条浅灰分区条；组内排序
-  仍按原来的状态优先级。**只有一个来源在跑时不画分区条**（没有分界可划），来源仍由
-  顶栏的计数说明。
+- 会话按来源**分区显示**：Hermes 在最上，Claude 居中，dsh 在最后，各有一条浅灰分区条；
+  组内排序仍按原来的状态优先级。**只有一个来源在跑时不画分区条**（没有分界可划），来源
+  仍由顶栏的计数说明。
 - dsh 行没有进程 pid 可用，存活由桥接心跳（`dsh-bridge.json`，15 秒一次）判定：心跳缺失
   或超过 90 秒未更新时标为「已退出」，连续两轮后移除。
 - 上下文本行优先取状态文件中的实测值；`request/context` 是低频事件，多数 dsh 行没有
   自带上限，此时回落到用户配置的上下文上限。
-- 当前安装方式为手工：把 `dsh-bridge/` 放入 dsh 的 desktop profile 并在其
-  `package.json` 中登记（步骤见 `dsh-bridge/README.md`）。安装器与 `--install-dsh-bridge`
-  尚未实现。
+- 安装与卸载：`claude-hud.exe --install-dsh-bridge` / `--uninstall-dsh-bridge`。
+  安装器把 `dsh-bridge/` 解出到 `%APPDATA%\claude-hud\dsh-bridge`，在 desktop profile 的
+  `package.json` 中登记 `link:` 依赖与 bundle（改前备份为 `package.json.claude-hud.bak`），
+  并复制到 `node_modules\dsh-hud-bridge`。安装后重启 dsh 生效。
+
+## Hermes Agent 会话
+
+Hermes 提供官方插件钩子，因此由同仓库的 `hermes-bridge/` 在 Hermes 宿主进程内把生命周期
+事件翻译成同样的状态文件（`provider` 字段为 `"hermes"`）。挂件仍然只读文件。
+
+- 覆盖的回合状态：回合开始 → 工作中；等待人工批准 / 输入 → 等待确认；回合结束 → 完成 /
+  被打断 / 错误；会话关闭或重置 → 移除该行。
+- 只显示真实对话（CLI、TUI、桌面客户端）；**IM 平台会话默认不显示**（插件 `config.json`
+  的 `hidden_platforms` 控制，默认 `["feishu"]`，设为 `[]` 即放开）。`cron` / `kanban` /
+  子代理等后台表面同样不写行，子代理会话写入 `nested: true` 由挂件隐藏。
+- 回合结束后该行保留 30 分钟，之后由插件清理；插件心跳（`hermes-bridge.json`，15 秒一次）
+  缺失或超过 90 秒未更新时，挂件把 Hermes 行标为「已退出」，连续两轮后移除。
+- 安装与卸载：`claude-hud.exe --install-hermes-bridge` / `--uninstall-hermes-bridge`。
+  安装器需要 WSL 内的 Hermes；它把插件复制到 `~/.hermes/plugins/hermes-hud-bridge`、
+  写入状态目录配置并执行 `hermes plugins enable`。首次安装由网关热加载、立即生效；
+  **升级桥接代码后需重启一次网关**（Hermes 不会重新导入已加载的模块）。
+- 已知限制：插件启用之前已结束的会话不会出现（不读历史库、不回放）；行名取会话首条用户
+  消息且不再变化；上下文占比来自最近一次 API 请求的输入规模。
+
+## 改会话名
+
+**双击任意一行**，会名原位变成输入框：输入新名字后按 **Enter** 保存，**Esc** 取消；
+清空后按 Enter 恢复默认名字。改过的名字保存在 `%APPDATA%\claude-hud\names.json`，
+重启挂件后仍然生效。
+
+- 只改**挂件里的显示**：不会写回 Claude Code 的转录、也不会改 dsh / Hermes 的状态文件；
+  在各自工具里看到的会话名不受影响。
+- 按 Enter 但没有改动文字时不会写入覆盖（避免把上游后续生成的标题永久钉死）。
+- 删掉 `names.json` 即清空全部改名。
 
 ## 自动缩放
 
