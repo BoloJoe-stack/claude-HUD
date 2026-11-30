@@ -246,17 +246,35 @@ class BridgeFileTest(unittest.TestCase):
             read_state(self.bridge, "c1")["nested"], "TTL 之后标记过期，普通会话照常显示"
         )
 
+    def test_merely_opening_a_session_writes_no_row(self):
+        # TUI 后端启动/切标签会给"打开但没说话"的会话发 on_session_open。它的标题是空、
+        # cwd 是进程目录，挂件只能回落到文件夹名（真机：/home/m → "m"）。不许建行。
+        self.bridge.handle(
+            "on_session_open",
+            {"session_id": "local-open", "platform": "tui", "reason": "create"},
+        )
+        self.assertFalse((self.bridge.sessions_dir / "local-open.json").exists())
+
+        # 真的开始回合了才建行；那之后打开它照旧刷新（不算新会话）。
+        self.bridge.handle("pre_llm_call", {"session_id": "local-open", "platform": "tui"})
+        self.assertTrue((self.bridge.sessions_dir / "local-open.json").exists())
+        self.clock.advance(5)
+        first = read_state(self.bridge, "local-open")["last_event_at"]
+        self.bridge.handle("on_session_open", {"session_id": "local-open", "platform": "tui"})
+        self.assertEqual(read_state(self.bridge, "local-open")["last_event_at"], int(self.clock.t))
+        self.assertGreater(int(self.clock.t), first)
+
     def test_a_one_shot_turn_leaves_no_row(self):
         original = bridge_mod.is_oneshot_turn
         try:
-            # `on_session_open` 在回合作用域之外（实测 finite=None）：它会先写一行种子。
+            # `on_session_open` 在回合作用域之外（实测 finite=None），但它不建行。
             bridge_mod.is_oneshot_turn = lambda: False
             self.bridge.handle(
                 "on_session_open", {"session_id": "local-oneshot", "platform": "cli"}
             )
-            self.assertTrue((self.bridge.sessions_dir / "local-oneshot.json").exists())
+            self.assertFalse((self.bridge.sessions_dir / "local-oneshot.json").exists())
 
-            # 第一条回合内钩子一到，种子行就被删掉，之后整段会话都不写。
+            # 第一条回合内钩子明确判为 oneshot：整段会话都不写。
             bridge_mod.is_oneshot_turn = lambda: True
             self.bridge.handle(
                 "pre_llm_call", {"session_id": "local-oneshot", "platform": "cli"}

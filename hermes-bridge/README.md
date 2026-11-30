@@ -51,7 +51,10 @@ messaging platforms are hidden by default — `config.json` may set
 `"hidden_platforms"` (default `["feishu"]`; use `[]` to show them).
 One-shot runs (`hermes -z`, `chat -q`; `created_source=oneshot`) write no row:
 their `platform` is also `cli`, so the bridge recognises them by the turn-scoped
-finite marker instead. Subagent child sessions are written with `nested: true`
+finite marker instead. A session that was only *opened* (no turn yet — e.g. a
+TUI restoring its tabs) gets no row either; the row appears with its first turn,
+so the HUD never shows an untitled "idle" row named after a folder.
+Subagent child sessions are written with `nested: true`
 and hidden by the HUD; when the subagent stops, its row is removed (the hidden
 marker survives until the TTL so a late completion event cannot reappear).
 

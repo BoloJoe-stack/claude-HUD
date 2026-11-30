@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 CONTRACT = 1
-PLUGIN_VERSION = "1.0.3"
+PLUGIN_VERSION = "1.0.4"
 
 #: State files older than this are removed by the maintenance thread. A finished
 #: turn stays visible for half an hour — long enough to notice, short enough that
@@ -416,6 +416,14 @@ class Bridge:
         raw_platform = kw.get("platform")
         platform = raw_platform if isinstance(raw_platform, str) else ""
         if platform in HIDDEN_SURFACES or platform in self.hidden_platforms:
+            return
+
+        # 只是"被打开"不算在跑。`on_session_open` 在 TUI 后端启动、切标签、恢复上次会话时
+        # 都会触发，包括 `message_count=0` 的空会话（2026-11-30 真机：一个从没说过话的
+        # TUI 会话在 HUD 上挂了一行「待命」，没有标题、名字回落到 `/home/m` → `m`）。
+        # 已有行照旧刷新（读旧会话也算一次活动），没有行就等第一条回合事件再建 ——
+        # `on_session_start` / `pre_llm_call` 距它只有几毫秒，不会漏掉真正开始的回合。
+        if hook == "on_session_open" and sid not in self.records:
             return
 
         # 一次性运行（`hermes -z` / `chat -q`）：`platform` 同样是 `cli`，只能靠回合
