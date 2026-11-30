@@ -27,6 +27,7 @@ mod model;
 mod state;
 mod hooks_install;
 mod bridge_install;
+mod bridge;
 mod names;
 mod transcript;
 mod usage;

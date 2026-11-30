@@ -1,5 +1,5 @@
 name: hermes-hud-bridge
-version: "1.0.2"
+version: "1.0.3"
 description: "Writes claude-hud state files from Hermes lifecycle hooks so the desktop HUD can show Hermes conversations. Observer only: no tools, no network, no config changes."
 author: "claude-hud"
 provides_hooks:

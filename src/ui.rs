@@ -708,13 +708,6 @@ fn no_cjk_message(candidates: &[PathBuf]) -> String {
 /// 而挂件不写回，所以盘上的 `transcript_offset` 恒为 0。若不复用内存里的
 /// offset，每轮都会从头重读整份 transcript —— 实测 5 个会话 88 MB 每轮 730 ms，
 /// 等于每秒白烧 0.7 秒 IO（这是"界面卡顿"的真正主因，不是只有第一轮慢）。
-/// 桥接心跳的过期阈值（秒）。方案 §4.2：15 秒一跳，允许连续丢 6 次 ⇒ 90 秒。
-/// dsh 与 Hermes 两个桥接共用这一条。
-const BRIDGE_HEARTBEAT_STALE_SECS: i64 = 90;
-
-/// 心跳文件的契约版本（两个桥接相同，见各自方案 §4.2）。
-const BRIDGE_CONTRACT: i64 = 1;
-
 /// 心跳文件位置 = **状态目录的上一级**（如 `%APPDATA%\claude-hud\dsh-bridge.json`）。
 ///
 /// 故意从 `sessions_dir` 推，而不是再取一次 `%APPDATA%`：集成测试用
@@ -727,23 +720,13 @@ fn bridge_heartbeat_path(sessions_dir: &Path, file: &str) -> PathBuf {
         .unwrap_or_else(|| sessions_dir.join(file))
 }
 
-/// 桥接心跳还活着吗。文件缺失 / 读不出 / 没有 `heartbeat_at` / `contract` 不是 1
-/// 一律算**不活** —— 方案 §4.2：文件缺失且存在对应来源的行时，视为桥接不可用，
-/// 全部标记「已退出」。契约版本不匹配同样按不可用处理：一个字段语义变了的桥接
-/// 写出来的行，挂件没有资格按老口径解释。
+/// 桥接心跳还活着吗。文件缺失 / 读不出 / `contract` 不是 1 / 时间戳在未来（超出容差）
+/// / 超过 90 秒 一律算**不活** —— 口径在 [`crate::bridge`]，与 `--doctor` 共用。
 fn bridge_alive(heartbeat: &Path, now: i64) -> bool {
-    let Ok(text) = std::fs::read_to_string(heartbeat) else {
-        return false;
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return false;
-    };
-    if v.get("contract").and_then(|x| x.as_i64()) != Some(BRIDGE_CONTRACT) {
-        return false;
-    }
-    v.get("heartbeat_at")
-        .and_then(|x| x.as_i64())
-        .is_some_and(|at| now - at <= BRIDGE_HEARTBEAT_STALE_SECS)
+    matches!(
+        crate::bridge::inspect(heartbeat, now),
+        crate::bridge::Heartbeat::Age(age) if age <= crate::bridge::STALE_SECS
+    )
 }
 
 fn poll_once(

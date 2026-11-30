@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 CONTRACT = 1
-PLUGIN_VERSION = "1.0.2"
+PLUGIN_VERSION = "1.0.3"
 
 #: State files older than this are removed by the maintenance thread. A finished
 #: turn stays visible for half an hour — long enough to notice, short enough that
@@ -135,6 +135,28 @@ def simplify_title(text: Any, max_units: int = 30) -> Optional[str]:
         out.append(ch)
         used += w
     return "".join(out)
+
+
+def is_oneshot_turn() -> bool:
+    """当前钩子所在的回合是不是一次性运行（`hermes -z` / `chat -q` / `--oneshot`）。
+
+    Hermes 把这件事存成会话行的 `created_source='oneshot'`，钩子载荷里看不见：
+    `platform` 被 `session_policy.SURFACES` 映射成 `cli`，与真正的终端会话同名。
+    唯一可靠的同进程判据是**回合作用域里的 finite 标记**（2026-11-30 探针实测：
+    `on_session_start` / `pre_llm_call` / `post_api_request` / `post_llm_call` /
+    `on_session_end` 全为 `True`，只有 `on_session_open` 在作用域之外）。
+
+    网关路径读 `gateway.session_finite`；经典 CLI 路径退回启动器设的环境变量。
+    两处都是尽力而为：取不到就按普通回合处理 —— **多列一行，绝不误藏真会话**。
+    """
+    try:
+        from gateway.session_finite import finite_turn_required
+
+        if finite_turn_required() is True:
+            return True
+    except Exception:  # noqa: BLE001 - 内部模块改名/移走都不许影响主流程
+        pass
+    return os.environ.get("HERMES_SINGLE_QUERY_SESSION") == "1"
 
 
 def state_for_hook(hook: str, kw: dict, current: str) -> Optional[str]:
@@ -295,7 +317,12 @@ class Bridge:
         self.monotonic = monotonic_fn
         self.records: dict[str, Record] = {}
         self._lock = threading.RLock()
-        self._nested_ids: set[str] = set()
+        #: 子会话 id -> 最后一次被记下的时刻。值是字典而不是集合：`subagent_stop` 之后
+        #: 还要留它一段（挡迟到的收尾事件），到 TTL 由维护线程回收。
+        self._nested_ids: dict[str, float] = {}
+        #: 已确认的一次性回合（`hermes -z` / `chat -q`）会话 id。它们的 `platform` 也是
+        #: `cli`，只能靠回合作用域的 finite 标记认出；认出来之后整段会话都不写行。
+        self._oneshot_ids: set[str] = set()
         self._last_heartbeat = 0.0
         self._last_maintain = 0.0
         self._thread: Optional[threading.Thread] = None
@@ -368,13 +395,19 @@ class Bridge:
             child = kw.get("child_session_id")
             if isinstance(child, str) and child:
                 with self._lock:
-                    self._nested_ids.add(child)
+                    self._nested_ids[child] = self.now()
             return
         if hook == "subagent_stop":
             child = kw.get("child_session_id") or kw.get("child_subagent_id")
-            if isinstance(child, str):
+            if isinstance(child, str) and child:
                 with self._lock:
-                    self._nested_ids.discard(child)
+                    # 子会话不是对话：停止之后那一行没有意义，直接删掉（原来它会以
+                    # `nested: true` 在盘上留到 TTL）。隐藏标记反过来要**留到 TTL** ——
+                    # 收尾事件可能晚到、且不一定带 `parent_session_id`，没有标记就会
+                    # 冒出一行"已完成"的子代理会话。
+                    self._nested_ids[child] = self.now()
+                    self.records.pop(child, None)
+                    self._delete_file(child)
             return
 
         sid = safe_id(kw.get("session_id"))
@@ -383,6 +416,24 @@ class Bridge:
         raw_platform = kw.get("platform")
         platform = raw_platform if isinstance(raw_platform, str) else ""
         if platform in HIDDEN_SURFACES or platform in self.hidden_platforms:
+            return
+
+        # 一次性运行（`hermes -z` / `chat -q`）：`platform` 同样是 `cli`，只能靠回合
+        # 作用域的 finite 标记区分。`on_session_open` 先于回合执行（不在作用域内），
+        # 可能已经写了一行种子，所以这里不是"跳过"，而是**把已有的行删掉**。
+        if platform == "cli" and is_oneshot_turn():
+            with self._lock:
+                if hook in DELETE_HOOKS:
+                    self._oneshot_ids.discard(sid)
+                else:
+                    self._oneshot_ids.add(sid)
+                self.records.pop(sid, None)
+                self._delete_file(sid)
+            return
+        if sid in self._oneshot_ids:
+            if hook in DELETE_HOOKS:
+                with self._lock:
+                    self._oneshot_ids.discard(sid)
             return
 
         now = self.now()
@@ -415,6 +466,7 @@ class Bridge:
                 rec.nested = True
             if sid in self._nested_ids:
                 rec.nested = True
+                self._nested_ids[sid] = now
 
             cwd = self._session_cwd()
             if cwd and not rec.cwd:
@@ -521,6 +573,15 @@ class Bridge:
                 elif rec.needs_write and self._write(rec):
                     rec.needs_write = False
                     rec.dirty_at = mono_ms
+            # 子会话的隐藏标记留到 TTL：期间迟到的收尾事件仍然不会写出可见行。
+            for child, seen in list(self._nested_ids.items()):
+                if seen < cutoff:
+                    self._nested_ids.pop(child, None)
+            # oneshot 的 id 只用来挡迟到的非回合事件（例如再次 `on_session_open`）；
+            # 会话早已结束，攒太多没有意义。超上限就整批忘掉 —— 代价是极旧的
+            # oneshot 会话若再被打开会显示一行，可接受（真实场景是几分钟内的事）。
+            if len(self._oneshot_ids) > 4096:
+                self._oneshot_ids.clear()
         # Files not in memory (written by another process, or before a reload):
         # delete only our own provider's files, and only when their content says
         # they are stale. The re-check and the unlink happen **under the lock** so
@@ -615,6 +676,7 @@ __all__ = [
     "Bridge",
     "CONTRACT",
     "HIDDEN_SURFACES",
+    "is_oneshot_turn",
     "PLUGIN_VERSION",
     "STATE_TTL_SECS",
     "record_from_json",

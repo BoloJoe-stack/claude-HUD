@@ -18,6 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import bridge as bridge_mod  # noqa: E402
 from bridge import (  # noqa: E402
     CONTRACT,
     STATE_TTL_SECS,
@@ -216,6 +217,72 @@ class BridgeFileTest(unittest.TestCase):
         self.bridge.handle("subagent_start", {"parent_session_id": "p", "child_session_id": "c1"})
         self.bridge.handle("pre_llm_call", {"session_id": "c1", "platform": "tui"})
         self.assertTrue(read_state(self.bridge, "c1")["nested"])
+
+    def test_subagent_stop_removes_the_row_and_keeps_the_marker_until_the_ttl(self):
+        self.bridge.handle("subagent_start", {"parent_session_id": "p", "child_session_id": "c1"})
+        self.bridge.handle("pre_llm_call", {"session_id": "c1", "platform": "tui"})
+        self.assertTrue(read_state(self.bridge, "c1")["nested"])
+
+        self.bridge.handle(
+            "subagent_stop", {"parent_session_id": "p", "child_session_id": "c1"}
+        )
+        self.assertFalse(
+            (self.bridge.sessions_dir / "c1.json").exists(), "子会话停止后不该把行留到 TTL"
+        )
+        self.assertNotIn("c1", self.bridge.records)
+
+        # 迟到的收尾事件（不带 parent_session_id）不许冒出一行可见的"已完成"。
+        self.bridge.handle(
+            "on_session_end", {"session_id": "c1", "platform": "tui", "completed": True}
+        )
+        self.assertTrue(read_state(self.bridge, "c1")["nested"], "写回的行仍须隐藏")
+
+    def test_the_nested_marker_expires_after_the_ttl(self):
+        self.bridge.handle("subagent_start", {"parent_session_id": "p", "child_session_id": "c1"})
+        self.clock.advance(STATE_TTL_SECS + 1)
+        self.bridge.maintain()
+        self.bridge.handle("pre_llm_call", {"session_id": "c1", "platform": "tui"})
+        self.assertFalse(
+            read_state(self.bridge, "c1")["nested"], "TTL 之后标记过期，普通会话照常显示"
+        )
+
+    def test_a_one_shot_turn_leaves_no_row(self):
+        original = bridge_mod.is_oneshot_turn
+        try:
+            # `on_session_open` 在回合作用域之外（实测 finite=None）：它会先写一行种子。
+            bridge_mod.is_oneshot_turn = lambda: False
+            self.bridge.handle(
+                "on_session_open", {"session_id": "local-oneshot", "platform": "cli"}
+            )
+            self.assertTrue((self.bridge.sessions_dir / "local-oneshot.json").exists())
+
+            # 第一条回合内钩子一到，种子行就被删掉，之后整段会话都不写。
+            bridge_mod.is_oneshot_turn = lambda: True
+            self.bridge.handle(
+                "pre_llm_call", {"session_id": "local-oneshot", "platform": "cli"}
+            )
+            self.assertFalse((self.bridge.sessions_dir / "local-oneshot.json").exists())
+            self.assertNotIn("local-oneshot", self.bridge.records)
+
+            self.bridge.handle(
+                "on_session_end", {"session_id": "local-oneshot", "completed": True}
+            )
+            self.assertFalse((self.bridge.sessions_dir / "local-oneshot.json").exists())
+
+            # 回合结束后（作用域外）再次 `on_session_open`：依旧不写。
+            bridge_mod.is_oneshot_turn = lambda: False
+            self.bridge.handle(
+                "on_session_open", {"session_id": "local-oneshot", "platform": "cli"}
+            )
+            self.assertFalse((self.bridge.sessions_dir / "local-oneshot.json").exists())
+        finally:
+            bridge_mod.is_oneshot_turn = original
+
+    def test_a_regular_cli_turn_is_still_listed(self):
+        # 反向对照：oneshot 的判据只对一次性回合成立，普通 CLI 会话不受影响。
+        self.bridge.handle("pre_llm_call", {"session_id": "local-cli", "platform": "cli"})
+        self.assertFalse(read_state(self.bridge, "local-cli")["nested"])
+        self.assertEqual(read_state(self.bridge, "local-cli")["state"], "working")
 
     def test_session_reset_removes_the_row(self):
         self.bridge.handle("pre_llm_call", {"session_id": "local-1", "platform": "tui"})

@@ -84,12 +84,14 @@ Hermes 提供官方插件钩子，因此由同仓库的 `hermes-bridge/` 在 Her
   被打断 / 错误；会话关闭或重置 → 移除该行。
 - 只显示真实对话（CLI、TUI、桌面客户端）；**IM 平台会话默认不显示**（插件 `config.json`
   的 `hidden_platforms` 控制，默认 `["feishu"]`，设为 `[]` 即放开）。`cron` / `kanban` /
-  子代理等后台表面同样不写行，子代理会话写入 `nested: true` 由挂件隐藏。
+  子代理等后台表面同样不写行，子代理会话写入 `nested: true` 由挂件隐藏，子代理停止后
+  该行即被删除。`hermes -z` / `chat -q` 这类一次性运行（`created_source=oneshot`）不写行。
 - 回合结束后该行保留 30 分钟，之后由插件清理；插件心跳（`hermes-bridge.json`，15 秒一次）
   缺失或超过 90 秒未更新时，挂件把 Hermes 行标为「已退出」，连续两轮后移除。
 - 安装与卸载：`claude-hud.exe --install-hermes-bridge` / `--uninstall-hermes-bridge`。
   安装器需要 WSL 内的 Hermes；它把插件复制到 `~/.hermes/plugins/hermes-hud-bridge`、
-  写入状态目录配置并执行 `hermes plugins enable`。首次安装由网关热加载、立即生效；
+  写入/更新状态目录配置（保留 `hidden_platforms` 等自定义键，原文件备份为
+  `config.json.bak`）并执行 `hermes plugins enable`。首次安装由网关热加载、立即生效；
   **升级桥接代码后需重启一次网关**（Hermes 不会重新导入已加载的模块）。
 - 已知限制：插件启用之前已结束的会话不会出现（不读历史库、不回放）；行名取会话首条用户
   消息且不再变化；上下文占比来自最近一次 API 请求的输入规模。

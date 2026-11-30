@@ -431,54 +431,61 @@ fn check_bridge(
     heartbeat_name: &str,
     label: &str,
 ) -> Finding {
+    use crate::bridge::{Heartbeat, STALE_SECS};
+
     let rows = count_provider_rows(sessions_dir, provider);
     let heartbeat = sessions_dir.parent().map(|p| p.join(heartbeat_name));
-    let parsed = heartbeat
+    let now = chrono::Local::now().timestamp();
+    let state = heartbeat
+        .as_ref()
+        .map(|p| crate::bridge::inspect(p, now))
+        .unwrap_or(Heartbeat::Missing);
+    // `version` 只用于消息里带出来，判活不看它（口径见 `crate::bridge`）。
+    let version = heartbeat
         .as_ref()
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok());
-    let now = chrono::Local::now().timestamp();
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get("version").and_then(|x| x.as_str()).map(str::to_owned))
+        .unwrap_or_else(|| "未知".to_owned());
 
-    let Some(value) = parsed else {
-        return if rows == 0 {
-            Finding::ok(
-                format!("{label} 桥接：没有使用痕迹"),
-                "没有状态文件，也没有心跳 —— 未安装或当前没有在跑。",
-            )
-        } else {
-            Finding::bad(
-                format!("{label} 桥接的心跳文件不存在"),
-                format!("盘上有 {rows} 条 {label} 行，但没有心跳；这些行会被界面判为已退出。"),
-            )
-        };
-    };
-
-    let contract = value.get("contract").and_then(|x| x.as_i64());
-    let at = value.get("heartbeat_at").and_then(|x| x.as_i64());
-    let version = value
-        .get("version")
-        .and_then(|x| x.as_str())
-        .unwrap_or("未知");
-    let age = at.map(|a| now - a);
-
-    match (contract, age) {
-        (Some(c), _) if c != 1 => Finding::bad(
+    match state {
+        Heartbeat::Missing => {
+            if rows == 0 {
+                Finding::ok(
+                    format!("{label} 桥接：没有使用痕迹"),
+                    "没有状态文件，也没有心跳 —— 未安装或当前没有在跑。",
+                )
+            } else {
+                Finding::bad(
+                    format!("{label} 桥接的心跳文件不存在"),
+                    format!("盘上有 {rows} 条 {label} 行，但没有心跳；这些行会被界面判为已退出。"),
+                )
+            }
+        }
+        Heartbeat::Unreadable => Finding::bad(
+            format!("{label} 桥接的心跳文件读不懂"),
+            format!("缺少 contract 或 heartbeat_at；版本 {version}。"),
+        ),
+        Heartbeat::ContractMismatch(c) => Finding::bad(
             format!("{label} 桥接的契约版本不兼容（contract={c}）"),
             format!("本挂件只认 contract=1；版本 {version} 写出的行语义可能已变。"),
         ),
-        (Some(1), Some(age)) if age <= 90 => Finding::ok(
+        Heartbeat::FromTheFuture(skew) => Finding::bad(
+            format!("{label} 桥接的心跳时间戳在未来（快 {skew} 秒）"),
+            format!(
+                "两侧时钟不一致，按不可用处理：{rows} 条 {label} 行会显示「已退出」。\
+                 校正系统时间后等下一跳（15 秒）即可；界面与自检同一口径。"
+            ),
+        ),
+        Heartbeat::Age(age) if age <= STALE_SECS => Finding::ok(
             format!("{label} 桥接存活"),
             format!("心跳 {age} 秒前；版本 {version}；{rows} 条状态文件。"),
         ),
-        (Some(1), Some(age)) => Finding::bad(
+        Heartbeat::Age(age) => Finding::bad(
             format!("{label} 桥接心跳已过期 {age} 秒"),
             format!(
-                "超过 90 秒即判不可用；{rows} 条 {label} 行会显示「已退出」并被移除。检查 Hermes/dsh 是否在运行、插件是否被禁用。"
+                "超过 {STALE_SECS} 秒即判不可用；{rows} 条 {label} 行会显示「已退出」并被移除。检查 Hermes/dsh 是否在运行、插件是否被禁用。"
             ),
-        ),
-        _ => Finding::bad(
-            format!("{label} 桥接的心跳文件读不懂"),
-            format!("缺少 contract 或 heartbeat_at；版本 {version}。"),
         ),
     }
 }
@@ -585,6 +592,17 @@ mod tests {
         let f = check_bridge(&d.join("sessions"), "hermes", "hermes-bridge.json", "Hermes");
         assert_eq!(f.level, Level::Bad, "{f:?}");
         assert!(f.title.contains("contract=2"), "{f:?}");
+    }
+
+    #[test]
+    fn a_heartbeat_from_the_future_is_a_failure_not_an_eternally_fresh_one() {
+        let d = bridge_dir("bridgefuture");
+        let now = chrono::Local::now().timestamp();
+        // 站在 10 分钟后：`now - at` 为负，旧口径会永远判"新鲜"。
+        write_hb(&d, "hermes-bridge.json", now + 600, 1);
+        let f = check_bridge(&d.join("sessions"), "hermes", "hermes-bridge.json", "Hermes");
+        assert_eq!(f.level, Level::Bad, "{f:?}");
+        assert!(f.title.contains("在未来"), "{f:?}");
     }
 
     #[test]

@@ -24,8 +24,9 @@ Or inside WSL:
 ```
 
 The installer copies the plugin to `~/.hermes/plugins/hermes-hud-bridge/`,
-writes `config.json` (the state directory) if it does not exist, and runs
-`hermes plugins enable hermes-hud-bridge`. A **first** install is hot-loaded by
+writes/updates `config.json` (the state directory; other keys you added, such as
+`hidden_platforms`, are kept and the old file is saved as `config.json.bak`),
+and runs `hermes plugins enable hermes-hud-bridge`. A **first** install is hot-loaded by
 the running gateway. **Upgrading the bridge code is not**: Hermes keeps the
 imported module, so restart the gateway
 (`sudo hermes gateway restart --system`) after replacing files.
@@ -48,7 +49,11 @@ Rows are written for real conversations (CLI, TUI, desktop). Background
 surfaces (`cron`, `kanban`, `subagent`, `internal`, `system`) are skipped, and
 messaging platforms are hidden by default — `config.json` may set
 `"hidden_platforms"` (default `["feishu"]`; use `[]` to show them).
-Subagent child sessions are written with `nested: true` and hidden by the HUD.
+One-shot runs (`hermes -z`, `chat -q`; `created_source=oneshot`) write no row:
+their `platform` is also `cli`, so the bridge recognises them by the turn-scoped
+finite marker instead. Subagent child sessions are written with `nested: true`
+and hidden by the HUD; when the subagent stops, its row is removed (the hidden
+marker survives until the TTL so a late completion event cannot reappear).
 
 A finished row stays visible for 30 minutes (`STATE_TTL_SECS`), then the
 maintenance thread removes it. A heartbeat file (`hermes-bridge.json`, written

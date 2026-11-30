@@ -264,6 +264,23 @@ fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
+/// 合并桥接的 `config.json`：把 `sessions_dir` 换成当前挂件的位置，**其它键原样保留**。
+///
+/// 旧版安装器"文件已存在就跳过"，于是挂件换过位置（或改过 AppData 重定向）之后，
+/// 重装仍然指着老路径，桥接会把行写到一个没人读的目录 —— 而且不报错。用户手写的
+/// `hidden_platforms` 必须留着，所以是**合并**而不是覆盖。
+///
+/// 读不懂的旧文件（非法 JSON、不是对象）按空表处理；调用方在 shell 里先把旧文件
+/// 备份成 `config.json.bak`，丢掉的只可能是本来就没法用的内容。
+fn merge_hermes_config(existing: Option<&str>, sessions_dir: &str) -> String {
+    let mut map = existing
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    map.insert("sessions_dir".to_string(), Value::String(sessions_dir.to_string()));
+    serde_json::to_string_pretty(&Value::Object(map)).expect("JSON 对象总能序列化")
+}
+
 /// 安装 Hermes 桥接：写暂存目录，再交给 WSL 内的 bash。
 pub fn install_hermes(sessions_dir: &Path) -> Result<String, String> {
     let staging = std::env::temp_dir().join("claude-hud-hermes-bridge");
@@ -275,10 +292,18 @@ pub fn install_hermes(sessions_dir: &Path) -> Result<String, String> {
         .ok_or_else(|| format!("无法把 {} 转成 WSL 路径", sessions_dir.display()))?;
     let staging_wsl = wsl_path(&staging)
         .ok_or_else(|| format!("无法把 {} 转成 WSL 路径", staging.display()))?;
+    // 重装时只更新 `sessions_dir`，用户写在 config.json 里的其它键（hidden_platforms 等）保留。
+    let existing = run_wsl(&format!(
+        "cat \"$HOME/.hermes/plugins/{HERMES_PLUGIN_NAME}/config.json\" 2>/dev/null || true"
+    ))
+    .unwrap_or_default();
+    let existing = existing.trim();
     fs::write(
         staging.join("config.json"),
-        serde_json::to_string_pretty(&json!({ "sessions_dir": sessions_wsl }))
-            .map_err(|e| format!("序列化 config.json 失败：{e}"))?,
+        merge_hermes_config(
+            if existing.is_empty() { None } else { Some(existing) },
+            &sessions_wsl,
+        ),
     )
     .map_err(|e| format!("写入暂存 config.json 失败：{e}"))?;
 
@@ -288,7 +313,8 @@ if [ ! -d "$HOME/.hermes/hermes-agent" ]; then echo "NO_HERMES"; exit 3; fi
 dest="$HOME/.hermes/plugins/{name}"
 mkdir -p "$dest"
 cp -f {staging}/plugin.yaml {staging}/__init__.py {staging}/bridge.py "$dest/"
-if [ ! -f "$dest/config.json" ]; then cp -f {staging}/config.json "$dest/config.json"; fi
+if [ -f "$dest/config.json" ]; then cp -f "$dest/config.json" "$dest/config.json.bak"; fi
+cp -f {staging}/config.json "$dest/config.json"
 HB="$HOME/.local/bin/hermes"
 [ -x "$HB" ] || HB="$(command -v hermes || true)"
 if [ -z "$HB" ]; then echo "NO_HERMES_CLI"; exit 4; fi
@@ -390,6 +416,38 @@ mod tests {
         assert_eq!(wsl_path(Path::new(r"relative\dir")), None);
         // `C:relative` 是"该盘当前目录"，不是根目录；拼成 /mnt/crelative 会写错地方。
         assert_eq!(wsl_path(Path::new("C:relative")), None);
+    }
+
+    #[test]
+    fn reinstall_updates_sessions_dir_and_keeps_user_keys() {
+        let existing = r#"{
+            "sessions_dir": "/mnt/c/Users/old/AppData/Roaming/claude-hud/sessions",
+            "hidden_platforms": ["feishu", "telegram"]
+        }"#;
+        let merged: Value =
+            serde_json::from_str(&merge_hermes_config(Some(existing), "/mnt/d/new/sessions")).unwrap();
+        assert_eq!(merged["sessions_dir"], "/mnt/d/new/sessions");
+        assert_eq!(
+            merged["hidden_platforms"],
+            json!(["feishu", "telegram"]),
+            "用户写在 config.json 里的键不许丢"
+        );
+    }
+
+    #[test]
+    fn a_broken_or_absent_old_config_still_yields_a_valid_one() {
+        let merged: Value =
+            serde_json::from_str(&merge_hermes_config(Some("not json"), "/mnt/d/new/sessions")).unwrap();
+        assert_eq!(merged["sessions_dir"], "/mnt/d/new/sessions");
+        assert_eq!(merged.as_object().unwrap().len(), 1);
+
+        // 合法但不是对象：同样按空表处理，不能把数组塞回对象里。
+        let merged: Value =
+            serde_json::from_str(&merge_hermes_config(Some("[1,2,3]"), "/mnt/d/new/sessions")).unwrap();
+        assert_eq!(merged["sessions_dir"], "/mnt/d/new/sessions");
+
+        let merged: Value = serde_json::from_str(&merge_hermes_config(None, "/mnt/d/new/sessions")).unwrap();
+        assert_eq!(merged["sessions_dir"], "/mnt/d/new/sessions");
     }
 
     #[test]
