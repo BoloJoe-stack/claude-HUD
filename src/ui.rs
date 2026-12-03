@@ -345,6 +345,16 @@ const MIN_INNER_WIDTH: f32 = 222.0;
 /// 由 `the_minimum_height_fits_the_header_and_one_whole_session` 守着。
 const MIN_INNER_HEIGHT: f32 = 160.0;
 
+/// 自动贴合在**最后一条会话下面**留的余量（点）。
+///
+/// `PanelFit::content_h(n)` 只算到第 n 行的**正文底**（行尾空白与会话间空白刻意不算，
+/// 否则默认窗装不下四条）。结果是最后一条的第二行**正好贴住窗口底边**：看起来像被裁掉，
+/// 而且窗口高度会按整点取整 —— 只要少 1pt，`draw_panel` 就把整行判成"装不下"而**整个不画**
+/// （用户 2026-09-17 定的规矩：宁可看不到，也不画半条）。
+/// 2026-12-03 用户报「增加/删除会话时，有时候空白，有时候显示不完全」，这一条与下面
+/// [`App::auto_fit`] 的"重发"一起收掉。
+const AUTO_FIT_BOTTOM_PAD: f32 = ROW_BOTTOM_GAP;
+
 pub fn run() -> eframe::Result<()> {
     // 临时诊断：后台线程 panic 会**静默**（GUI 从 explorer 起，stderr 没人看）——
     // 那正好会表现为"界面冻在某一帧"，所以先把它记进探针日志。
@@ -454,6 +464,8 @@ pub fn run() -> eframe::Result<()> {
                 pos_stable_since: None,
                 dragging: None,
                 auto_fit_rows: None,
+                auto_fit_need: None,
+                auto_fit_pending: None,
                 last_ppp: None,
                 geom_diag: None,
                 startup_clamped: false,
@@ -2548,9 +2560,16 @@ struct App {
 
     /// 上一次**自动贴合窗口高度**时看到的会话条数。`None` = 还没贴过。
     ///
-    /// 只在**条数变化**时动手：每一帧都按内容重算的话，用户手动拉出来的高度会被
-    /// 立刻拽回去（那条路已经由拖动/缩放自己管）。条数没变就一律不碰。
+    /// 条数变了当然要重贴。**条数没变、版面高度却变了**（顶栏换行、缩放取整差 1pt、
+    /// 上一批命令没落地）也要重贴 —— 那由下面的 `auto_fit_need` 与 `auto_fit_pending`
+    /// 判定；用户手动拉出来的高度依旧不碰（判据见 [`App::auto_fit`]）。
     auto_fit_rows: Option<usize>,
+
+    /// 上一次贴合时算出的**目标高度**（点）。用来发现"条数没变、版面变了"。
+    auto_fit_need: Option<f32>,
+
+    /// 发出后还没确认落地的贴合命令（见 [`PendingFit`]）。`None` = 没有待验证的。
+    auto_fit_pending: Option<PendingFit>,
 
     /// 上一帧的 `pixels_per_point`。换显示器 / 改缩放时它会变，而**同一份版面在不同
     /// 缩放下的高度差几个点**（字体按物理像素取整）⇒ 必须重新贴合一次，否则窗口会
@@ -2729,18 +2748,23 @@ impl App {
         }
         self.last_ppp = Some(ppp);
         self.auto_fit_rows = None;
+        self.auto_fit_need = None;
+        self.auto_fit_pending = None;
     }
 
     /// 会话条数变了 ⇒ 把窗口**高度**贴到"刚好装下"。
     ///
     /// 用户 2026-10-30："本来有四个会话，删去三个之后 HUD 应该缩小；增加会话则应该变大。"
     ///
-    /// 三条闸门，每一条都对应一种"按条数无条件贴合"会弄坏的情形：
+    /// 闸门，每一条都对应一种"无条件贴合"会弄坏的情形：
     /// 1. **首轮扫描还没落地时不动** —— 那一刻的 0 行只是"还不知道"（见
     ///    `SnapshotData::first_scan_done`），照它缩窗会在启动头一秒把窗口抽小再弹回来；
     /// 2. **正在手动拖动/缩放时不动** —— 用户手里的事优先；松手后条数若仍与上次不同，
     ///    下一轮自然会补上（`auto_fit_rows` 只在真的发过命令后才记账）；
-    /// 3. **条数没变时不动** —— 否则用户手动拉出来的高度每帧都会被拽回去。
+    /// 3. **版面高度没变时不动** —— 否则用户手动拉出来的高度每帧都会被拽回去。
+    ///    注意判据是**目标高度**（`auto_fit_need`）而不是条数：顶栏换行、跨缩放取整
+    ///    都会在条数不变时改变版面；用户手动拉出来的高度不改变目标，因此不会被拽回。
+    /// 4. **发出去的命令会核一次** —— 被系统吃掉就重发（有界，见 [`PendingFit`]）。
     ///
     /// 宽度**一律不碰**（那是用户的排版偏好），只改高度。窗口以**左上角为锚**变高变矮；
     /// 变高后若整窗会跑出屏幕，就把原点夹回来（与 2026-09-30「窗口跑到屏幕外」同一道保护）。
@@ -2753,9 +2777,8 @@ impl App {
         monitor_at: &dyn Fn(egui::Pos2) -> Option<egui::Rect>,
     ) {
         if !first_scan_done || self.dragging.is_some() {
-            return;
-        }
-        if self.auto_fit_rows == Some(rows) {
+            // 用户接手了窗口：撤销待验证的重发，别在松手后再补一条把他拽回去。
+            self.auto_fit_pending = None;
             return;
         }
 
@@ -2764,8 +2787,50 @@ impl App {
         // 而不是把这次条数变化白白吃掉。
         let Some(inner) = inner else { return };
         let monitor = outer.and_then(|o| monitor_at(o.min + o.size() / 2.0));
+        let target = auto_fit_target(rows, metrics, inner, monitor);
+
+        // 上一条命令落地了（窗口已经到了目标高度，±1.5pt 容整点取整）⇒ 清账。
+        if let Some(p) = self.auto_fit_pending {
+            if (inner.height() - p.target).abs() <= 1.5 {
+                self.auto_fit_pending = None;
+            }
+        }
+
+        // 什么时候动手：
+        // 1. 条数变了；
+        // 2. **条数没变、目标高度变了** —— 顶栏多/少一行（会话数、来源括号、今日 token
+        //    长度都会换行）、跨缩放取整差 1pt 之类。原先只认条数 ⇒ 这种窗口高度会一直
+        //    停在旧值，最后一条被静默跳过（2026-12-03 用户报的"显示不完全"）。
+        //    手动拉出来的高度不会触发它：`target` 只由**版面**决定，与用户拉的尺寸无关。
+        // 3. 上一条命令还没落地（`auto_fit_pending`）—— 有界重发，见 [`PendingFit`]。
+        let layout_changed = self.auto_fit_need.is_none_or(|n| (n - target).abs() > 2.0);
+        if self.auto_fit_rows == Some(rows)
+            && !layout_changed
+            && self.auto_fit_pending.is_none()
+        {
+            return;
+        }
 
         self.auto_fit_rows = Some(rows);
+        self.auto_fit_need = Some(target);
+
+        // 重发闸门：刚发过的那一帧先等一等（命令要到下一帧才真正生效）。
+        let retry = match self.auto_fit_pending {
+            Some(p) if p.frames < 2 => {
+                self.auto_fit_pending = Some(PendingFit {
+                    frames: p.frames + 1,
+                    ..p
+                });
+                return;
+            }
+            Some(p) if p.retries == 0 => {
+                self.auto_fit_pending = None;
+                return;
+            }
+            Some(p) => Some(p.retries - 1),
+            None => None,
+        };
+
         let Some((size, pos)) = plan_auto_fit(rows, metrics, inner, outer, monitor) else {
             return;
         };
@@ -2774,7 +2839,42 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        self.auto_fit_pending = match retry {
+            Some(left) if left == 0 => None,
+            Some(left) => Some(PendingFit {
+                target: size.y,
+                retries: left,
+                frames: 0,
+            }),
+            None => Some(PendingFit {
+                target: size.y,
+                retries: 2,
+                frames: 0,
+            }),
+        };
     }
+}
+
+/// 按这一帧的版面算出的**绝对目标高度**（点）。
+///
+/// 绝对而不是增量：`inner.height() − metrics.available_h` 是面板上下内边距，同一帧里
+/// 两个数一起量出来 ⇒ `content_h + 内边距` 与窗口当前高矮无关。这样"窗口没落在目标上"
+/// （命令被系统吃掉、被屏幕高度夹住、被手动拖过）时，目标值仍然只有一个，重发不会漂。
+fn auto_fit_target(
+    rows: usize,
+    metrics: &PanelFit,
+    inner: egui::Rect,
+    monitor: Option<egui::Rect>,
+) -> f32 {
+    // `inner − available_h` 是面板上下内边距，**同一帧里**量出来的两个数相减 ⇒ 这条
+    // 式子的结果与窗口当前高矮无关（窗口没落在目标上时算出来的仍是同一个目标）。
+    let mut height =
+        (inner.height() + metrics.delta(rows) + AUTO_FIT_BOTTOM_PAD).max(MIN_INNER_HEIGHT);
+    // 上限 = 最近那块屏的高度：会话再多也不许把窗口长到屏幕外。
+    if let Some(monitor) = monitor {
+        height = height.min(monitor.height());
+    }
+    height
 }
 
 /// "按会话条数贴合窗口"的**纯计算**部分：给定这一帧的版面和窗口几何，算出新的尺寸
@@ -2789,11 +2889,7 @@ fn plan_auto_fit(
     outer: Option<egui::Rect>,
     monitor: Option<egui::Rect>,
 ) -> Option<(egui::Vec2, Option<egui::Pos2>)> {
-    let mut height = (inner.height() + metrics.delta(rows)).max(MIN_INNER_HEIGHT);
-    // 上限 = 最近那块屏的高度：会话再多也不许把窗口长到屏幕外。
-    if let Some(monitor) = monitor {
-        height = height.min(monitor.height());
-    }
+    let height = auto_fit_target(rows, metrics, inner, monitor);
     // 2pt 以内当作"不用动"：默认窗 320×380 装四条会话时差 1pt（实测量的余量），
     // 为这 1pt 发一条窗口命令没有意义，还会让"启动后窗口是否跳了一下"变成一个话题。
     //
@@ -2814,6 +2910,23 @@ fn plan_auto_fit(
         }
     }
     Some((egui::vec2(inner.width(), height), pos))
+}
+
+/// 一条**发出去、还没确认落地**的自动贴合命令。
+///
+/// 为什么需要它：`InnerSize` 是往 egui 里投一条命令，真正的 `SetWindowPos` 在下一帧
+/// 才发生；而窗口系统**可能不按我们说的做**（比如被最小化、被别的东西改尺寸）。
+/// 原先发完就记账（`auto_fit_rows = Some(rows)`），命令一旦被吃掉，窗口就停在错的高度
+/// 直到下一次条数变化 —— 用户 2026-12-03 报的「有时候会有空白 / 有时候显示不完全」
+/// 正是这个形态。这里留一次**有界重发**：隔两帧确认没落地才再发一次，用完就认。
+#[derive(Clone, Copy, Debug)]
+struct PendingFit {
+    /// 我们要求的内高（点）。
+    target: f32,
+    /// 还能重发几次。
+    retries: u8,
+    /// 已等待的帧数（egui 只在需要时重绘，所以这是"帧"不是"秒"）。
+    frames: u8,
 }
 
 impl eframe::App for App {
@@ -4333,6 +4446,8 @@ mod tests {
             saved_pos: [0.0, 0.0],
             dragging: None,
             auto_fit_rows: None,
+            auto_fit_need: None,
+            auto_fit_pending: None,
             last_ppp: None,
             geom_diag: None,
             startup_clamped: false,
@@ -4445,27 +4560,28 @@ mod tests {
         let inner = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(320.0, 380.0));
         let monitor = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(2560.0, 1440.0));
 
-        // 四条 = 默认尺寸，刚好装下 ⇒ 不动。
-        assert!(
-            plan_auto_fit(4, &fit, inner, Some(inner), Some(monitor)).is_none(),
-            "四条会话在默认尺寸下已经装得下，不该发尺寸命令"
-        );
+        // 四条：content_h(4)=363 + 内边距 16 + 底部余量 8 = 387。
+        // 默认窗 380 装得下（`content_h(4) < available_h`），但自动贴合会补上
+        // `AUTO_FIT_BOTTOM_PAD` —— 最后一条不再贴着窗口底边，也留出 1pt 取整误差。
+        let (size, _) =
+            plan_auto_fit(4, &fit, inner, Some(inner), Some(monitor)).expect("四条应补底部余量");
+        assert_eq!(size.y, 387.0);
 
-        // 删到三条：高度 380 + delta(3)=−95 ⇒ 285。
+        // 删到三条：269 + 16 + 8 ⇒ 293。
         let (size, pos) =
             plan_auto_fit(3, &fit, inner, Some(inner), Some(monitor)).expect("三条应当缩窗");
-        assert_eq!(size, egui::vec2(320.0, 285.0), "只改高度，宽度一律不碰");
+        assert_eq!(size, egui::vec2(320.0, 293.0), "只改高度，宽度一律不碰");
         assert_eq!(pos, None, "窗口没出屏，原点不许动");
 
-        // 删到一条：算出来 97pt，但下限是"至少看得清一条会话"的 160。
+        // 删到一条：算出来 105pt，但下限是"至少看得清一条会话"的 160。
         let (size, _) =
             plan_auto_fit(1, &fit, inner, Some(inner), Some(monitor)).expect("一条应当缩窗");
         assert_eq!(size.y, MIN_INNER_HEIGHT, "不许缩到看不见一条会话");
 
-        // 增加到六条：380 + delta(6)=187 ⇒ 567。
+        // 增加到六条：551 + 16 + 8 ⇒ 575。
         let (size, _) =
             plan_auto_fit(6, &fit, inner, Some(inner), Some(monitor)).expect("六条应当长高");
-        assert_eq!(size, egui::vec2(320.0, 567.0));
+        assert_eq!(size, egui::vec2(320.0, 575.0));
     }
 
     #[test]
@@ -4585,21 +4701,97 @@ mod tests {
         assert_eq!(app.auto_fit_rows, Some(4), "同一个缩放不许每帧重贴");
     }
 
+    /// **条数没变、版面高度变了**（顶栏换行 / 取整差 1pt）⇒ 必须重贴一次。
+    ///
+    /// 2026-12-03 用户报「增加或删除会话时，有时候空白、有时候显示不完全」：原先只认
+    /// **条数**，而顶栏的行数会随会话数括号、今日 token 长度换行 —— 版面高了几点，
+    /// 窗口不跟，最后一条就被 `draw_panel` 整个跳过（空白则是反方向）。
+    #[test]
+    fn a_layout_height_change_refits_even_though_the_row_count_is_unchanged() {
+        let fit = auto_fit_fixture();
+        let mut app = test_app();
+        // 第一帧：顶栏一行（header_h=33）⇒ 目标 387。
+        let cmds = auto_fit_commands(&mut app, 4, true, &fit);
+        assert_eq!(sent_inner_size_of(&cmds), Some(egui::vec2(320.0, 387.0)));
+        app.auto_fit_pending = None; // 模拟命令已落地
+
+        // 同一份条数再来一帧、版面也没变 ⇒ 不许动。
+        assert!(auto_fit_commands(&mut app, 4, true, &fit).is_empty());
+
+        // 顶栏多了一行（33 ⇒ 50）：目标 404，必须重贴。
+        let taller = PanelFit {
+            header_h: 50.0,
+            ..fit.clone()
+        };
+        let cmds = auto_fit_commands(&mut app, 4, true, &taller);
+        assert_eq!(
+            sent_inner_size_of(&cmds),
+            Some(egui::vec2(320.0, 404.0)),
+            "顶栏换行后必须长高，否则最后一条会被整个跳过"
+        );
+    }
+
+    /// 命令被窗口系统吃掉时：**有界重发**，落地或次数用完就认，不许每帧纠缠。
+    #[test]
+    fn a_dropped_resize_is_retried_then_left_alone() {
+        let fit = auto_fit_fixture();
+        let mut app = test_app();
+        // 夹具的窗口永远报 320×380（= 命令从没落地）。
+        assert_eq!(
+            sent_inner_size_of(&auto_fit_commands(&mut app, 1, true, &fit)),
+            Some(egui::vec2(320.0, MIN_INNER_HEIGHT)),
+            "第一帧要贴"
+        );
+        // 隔两帧再确认。
+        assert!(auto_fit_commands(&mut app, 1, true, &fit).is_empty());
+        assert!(auto_fit_commands(&mut app, 1, true, &fit).is_empty());
+        assert_eq!(
+            sent_inner_size_of(&auto_fit_commands(&mut app, 1, true, &fit)),
+            Some(egui::vec2(320.0, MIN_INNER_HEIGHT)),
+            "两帧后还没落地 ⇒ 重发一次"
+        );
+        // 再跑一轮仍不落地：用完重试次数就得停手（别把用户手动拉的高度当成"没落地"）。
+        for _ in 0..4 {
+            let _ = auto_fit_commands(&mut app, 1, true, &fit);
+        }
+        assert!(
+            auto_fit_commands(&mut app, 1, true, &fit).is_empty(),
+            "重试用完就认，不许每帧纠缠"
+        );
+    }
+
     /// 差 1pt 的"装不下"也得长高 —— 2pt 容忍带**只对不变/变小**成立。
     #[test]
     fn auto_fit_always_grows_even_by_a_single_point() {
         let fit = auto_fit_fixture();
-        let inner = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(320.0, 380.0));
         let monitor = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(2560.0, 1440.0));
-        // available_h=364，content_h(4)=33+3×94+50.5=365.5 ⇒ 差 1.5pt（落在旧版本的 2pt 容忍带里）
+        // available_h=364，content_h(4)=33+3×94+50.5=365.5 ⇒ 目标 365.5+16+8=389.5。
         let tight = PanelFit {
             available_h: 364.0,
             row_h: 50.5,
             ..fit.clone()
         };
-        let (size, _) = plan_auto_fit(4, &tight, inner, Some(inner), Some(monitor))
+        // 现高 388（内容区 = 388−16 = 372）：离目标 389.5 只差 1.5pt —— 但要**长高**，
+        // 2pt 容忍带不适用。
+        let at_386 = PanelFit {
+            available_h: 372.0,
+            ..tight.clone()
+        };
+        let inner = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(320.0, 388.0));
+        let (size, _) = plan_auto_fit(4, &at_386, inner, Some(inner), Some(monitor))
             .expect("差 1.5pt 也是装不下：必须长高，否则最后一条会被整个跳过");
-        assert_eq!(size.y, 381.5);
+        assert_eq!(size.y, 389.5);
+
+        // 反方向：已经比目标高 1.5pt ⇒ 容忍带生效，不动（否则用户手动拉出来的高度会被拽回）。
+        let at_391 = PanelFit {
+            available_h: 375.0,
+            ..tight.clone()
+        };
+        let inner = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(320.0, 391.0));
+        assert!(
+            plan_auto_fit(4, &at_391, inner, Some(inner), Some(monitor)).is_none(),
+            "只多 1.5pt 的空白不值得发一条窗口命令"
+        );
     }
 
     /// **贴着窗口边按下再拖，窗口真的被缩放** —— 端到端，断言的是**发给窗口系统的几何**。
