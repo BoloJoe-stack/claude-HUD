@@ -32,6 +32,7 @@ struct Point {
 unsafe extern "system" {
     fn GetCursorPos(p: *mut Point) -> i32;
     fn GetAsyncKeyState(v_key: i32) -> i16;
+    fn GetDoubleClickTime() -> u32;
 }
 
 /// 左键**此刻**是不是还按着（向系统要，不猜）。
@@ -68,5 +69,52 @@ pub fn screen_pos() -> Option<egui::Vec2> {
         None
     } else {
         Some(egui::vec2(p.x as f32, p.y as f32))
+    }
+}
+
+/// 系统设定的**双击间隔**（毫秒），即控制面板「鼠标 → 双击速度」那个值。
+///
+/// Windows 默认 **500 ms**，而 egui 0.36 的 `InputOptions::max_double_click_delay`
+/// 默认只有 **0.3 s** —— 用户 2026-12-03 报的「HUD 上改名要点好几次才成功」与这个
+/// 差异吻合（比系统慢的双击在 egui 眼里是两次单击）。挂件启动时用这个数覆盖 egui 的默认值。
+///
+/// 取不到（返回 0）时返回 `None`，调用方**保持 egui 的默认值**，不猜一个数。
+pub fn double_click_ms() -> Option<u32> {
+    // SAFETY: 无参数、无指针，返回系统设置的一个整数。
+    let ms = unsafe { GetDoubleClickTime() };
+    (ms > 0).then_some(ms)
+}
+
+/// 把系统给的双击间隔（ms）换算成 egui 要的秒数，并夹到 `[0.2, 1.0]`。
+///
+/// - **下限 0.2 s**：系统设置允许 100–900 ms，但低于 0.2 s 的双击窗口会让"点两下"
+///   几乎不可能命中；0.2 只是兜底，正常机器不会走到。
+/// - **上限 1.0 s**：再长会把两次**无关的**单击粘成一次双击 —— 改名的入口会变得
+///   过于敏感（用户点一下行、隔一秒再点另一处，就被判成双击）。
+///
+/// 纯函数：取值来自系统，但换算与夹取可以在测试里钉住。
+pub fn clamp_double_click_secs(ms: u32) -> f64 {
+    (ms as f64 / 1000.0).clamp(0.2, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_system_double_click_time_is_converted_to_seconds() {
+        // Windows 默认 500 ms —— 正是 egui 默认 0.3 s 之外的那一档。
+        assert!((clamp_double_click_secs(500) - 0.5).abs() < 1e-9);
+        assert!((clamp_double_click_secs(300) - 0.3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn absurd_system_values_are_clamped_on_both_ends() {
+        // 下限：再快也不低于 0.2 s（否则双击不可能命中）
+        assert!((clamp_double_click_secs(100) - 0.2).abs() < 1e-9);
+        assert!((clamp_double_click_secs(0) - 0.2).abs() < 1e-9);
+        // 上限：再慢也不超过 1.0 s（否则两次无关单击会被粘成双击）
+        assert!((clamp_double_click_secs(900) - 0.9).abs() < 1e-9);
+        assert!((clamp_double_click_secs(5000) - 1.0).abs() < 1e-9);
     }
 }

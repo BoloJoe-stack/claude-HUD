@@ -29,6 +29,7 @@ mod hooks_install;
 mod bridge_install;
 mod bridge;
 mod names;
+mod registry;
 mod transcript;
 mod usage;
 mod view;

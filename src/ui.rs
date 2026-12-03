@@ -40,6 +40,11 @@ struct SnapshotData {
     /// 这一位就是那个区分。与顶栏对 `ledger.day()` 的既有口径**同一条规矩**：
     /// **读不到 ≠ 0，读不到就少说一句，不编一个数出来。**
     first_scan_done: bool,
+    /// 运行中会话的**实时名字**（`~/.claude/sessions/<pid>.json`，见 [`crate::registry`]）。
+    ///
+    /// 由轮询线程每轮重读（几个几百字节的小文件）；改名后不必等转录重写就能上屏。
+    /// 渲染线程只拿它盖名字，不做 IO。
+    registry: crate::registry::Registry,
 }
 
 // ---- 外观常量（用户 2026-09-14 裁定："UI 改成小游戏风格，白底黑边，数码字体"）----
@@ -444,6 +449,16 @@ pub fn run() -> eframe::Result<()> {
             // 候选的挑选与读取已在 `run` 开头做完（那一步要早于窗口，见那里的说明）。
             let bytes = cjk.map(|(_, bytes)| bytes);
             cc.egui_ctx.set_fonts(build_font_definitions(bytes));
+
+            // 双击窗口改用**系统设置**（`GetDoubleClickTime`，Windows 默认 500 ms）。
+            // egui 0.36 默认只有 300 ms —— 用户 2026-12-03 报的「HUD 上改名要点好几次」
+            // 与这个差距吻合：比系统慢的双击在 egui 眼里只是两次单击。
+            if let Some(ms) = cursor::double_click_ms() {
+                let secs = cursor::clamp_double_click_secs(ms);
+                cc.egui_ctx
+                    .options_mut(|o| o.input_options.max_double_click_delay = secs);
+                diag_log(&format!("双击窗口 = {secs:.3}s（系统 {ms}ms）"));
+            }
 
             let snapshot: Snapshot = Arc::new(Mutex::new(SnapshotData::default()));
             let alive = Arc::new(AtomicBool::new(true));
@@ -930,10 +945,24 @@ fn spawn_poller(
         // 睡眠切片：退出时不必等满一个周期（见 on_exit 的 join）
         let slice = Duration::from_millis(50).min(interval);
 
+        let claude_sessions = paths::real_claude_sessions_dir();
+        // 只有**变了**才记一行（改名是低频动作）：用来在真机上确认"注册表真的读到了、
+        // 读出来的是哪几条"——目录写错时它会安静地返回空表，不记就看不出来。
+        let mut last_registry: Option<crate::registry::Registry> = None;
         while alive.load(Ordering::Relaxed) {
             let now = chrono::Local::now().timestamp();
             let rows = poll_once(&dir, &mut deltas, &mut offsets, &mut dead_streak, &cfg, now);
             scanner.scan(usage::today());
+            // 运行中会话的实时名字：改名当场就落在这个目录里，不必等转录重写
+            // （用户 2026-12-03 报的「VS Code 改名 HUD 不变」）。
+            let registry = crate::registry::load_from(&claude_sessions);
+            if last_registry.as_ref() != Some(&registry) {
+                diag_log(&format!(
+                    "registry {} 条：{registry:?}",
+                    registry.len()
+                ));
+                last_registry = Some(registry.clone());
+            }
             if let Ok(mut slot) = snapshot.lock() {
                 // ⚠️ 交给 UI 的是**视图**而不是整本账：整本账每帧克隆要 172 µs，
                 // 而 UI 只读其中三样（1.8 µs），差 97 倍 —— 见 `usage::Ledger::view`。
@@ -942,6 +971,7 @@ fn spawn_poller(
                     ledger: scanner.ledger().view(),
                     // 走到这里说明**这一轮扫描已经完成**（哪怕它一条会话都没扫到）。
                     first_scan_done: true,
+                    registry,
                 };
             }
             if !alive.load(Ordering::Relaxed) {
@@ -2499,8 +2529,24 @@ fn draw_panel(
             egui::Id::new(("hud-rename", row.session_id.as_str())),
             egui::Sense::click(),
         );
-        if response.double_clicked() {
+        // 双击 / 三击都算"进入改名"。
+        //
+        // - 双击窗口已在 `App::new` 里改成**系统设置**（`GetDoubleClickTime`，默认 500 ms；
+        //   egui 自己的默认只有 300 ms）—— 用户 2026-12-03 报的「要点好几次才能改」
+        //   与那 200 ms 的差距吻合。
+        // - **三击是兜底**：手快的人连点三下时，egui 报的是 `triple_clicked` 而不是
+        //   `double_clicked` —— 只认后者会让"点得快"反而进不去改名。
+        // 两者都是用户动作，顺手记进诊断日志（默认关闭），真机再犯时能一眼看出走到哪一步。
+        if response.double_clicked() || response.triple_clicked() {
+            diag_log(&format!(
+                "row rename entry id={} dbl={} tri={}",
+                row.session_id,
+                response.double_clicked(),
+                response.triple_clicked()
+            ));
             double_clicked = Some(row.session_id.clone());
+        } else if response.clicked() {
+            diag_log(&format!("row single click id={}", row.session_id));
         }
     }
     metrics.double_clicked = double_clicked;
@@ -2955,8 +3001,12 @@ impl eframe::App for App {
             .lock()
             .map(|r| r.clone())
             .unwrap_or_default();
-        // 用户改过的名字**在渲染前**盖上去：优先级高于转录标题 / `display_name` / 文件夹名。
+        // 名字按**三级**盖（用户 2026-12-03 裁定「HUD 上面改 ＞ 改会话名」）：
+        //   ① 运行中会话的实时名字（`~/.claude/sessions/<pid>.json`，改名当场可见）
+        //   ② HUD 覆盖表（`names.json`）—— **最高**，先应用谁都盖不掉它
+        //   ③ 没有以上两样时，行上的默认名（转录标题 / 文件夹名）
         let mut rows = snap.rows;
+        crate::registry::apply(&mut rows, &snap.registry);
         names::apply(&mut rows, &self.names);
 
         // 启动时**先**把窗口夹回可见桌面（要 `pixels_per_point`，而窗口建好之前拿不到，

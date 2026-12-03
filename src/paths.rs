@@ -45,11 +45,33 @@ pub fn real_projects_dir() -> PathBuf {
     if let Some(over) = std::env::var_os("CLAUDE_HUD_PROJECTS_DIR") {
         return PathBuf::from(over);
     }
-    let home = std::env::var_os("USERPROFILE")
+    let home = claude_home();
+    home.join(".claude").join("projects")
+}
+
+/// Claude Code 的**运行中会话注册表**：`~/.claude/sessions/<pid>.json`。
+///
+/// 每份文件对应一个正在跑的 CLI 进程，字段里有 `sessionId` / `name` / `nameSource` /
+/// `nameSince` / `updatedAt` / `status`。它是**实时**的：在 VS Code 或 CLI 里改名时，
+/// 这里当场更新；而转录里的 `custom-title` 只在会话有活动时重写 —— 空闲会话改名后
+/// 转录不动 ⇒ 只读转录的挂件看不见（用户 2026-12-03 报的「改名了 HUD 不变」）。
+///
+/// `CLAUDE_HUD_CLAUDE_SESSIONS_DIR` 是集成/单测用的覆盖入口；与
+/// `CLAUDE_HUD_SESSIONS_DIR`（**我们自己的**状态目录）不是一回事，别混。
+pub fn real_claude_sessions_dir() -> PathBuf {
+    if let Some(over) = std::env::var_os("CLAUDE_HUD_CLAUDE_SESSIONS_DIR") {
+        return PathBuf::from(over);
+    }
+    claude_home().join(".claude").join("sessions")
+}
+
+/// `~` 的近似：Windows 优先 `USERPROFILE`，其余平台 `HOME`；都取不到时回落到当前目录。
+/// 仅仅为了拼出 `.claude/...` 的路径，不做任何规范化。
+fn claude_home() -> PathBuf {
+    std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".claude").join("projects")
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// 同一个道理，配置路径也需要可覆盖的真实入口。两个理由：
