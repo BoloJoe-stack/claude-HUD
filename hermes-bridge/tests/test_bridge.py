@@ -30,15 +30,19 @@ from bridge import (  # noqa: E402
 
 
 class FakeCtx:
-    def __init__(self, cwd: str = "/mnt/d/work/example"):
+    def __init__(self, cwd: str = "/mnt/d/work/example", surface: str = ""):
         self.handlers = {}
         self.cwd = cwd
+        self.surface = surface
 
     def register_hook(self, name, fn):
         self.handlers[name] = fn
 
     def session_cwd(self):
         return self.cwd
+
+    def session_surface(self):
+        return self.surface
 
 
 class Clock:
@@ -67,10 +71,10 @@ class TempSessionDir:
         self._td.cleanup()
 
 
-def make_bridge(cwd: str = "/mnt/d/work/example"):
+def make_bridge(cwd: str = "/mnt/d/work/example", surface: str = ""):
     tmp = TempSessionDir()
     clock = Clock()
-    ctx = FakeCtx(cwd)
+    ctx = FakeCtx(cwd, surface)
     bridge = Bridge(
         ctx,
         tmp.sessions,
@@ -231,10 +235,16 @@ class BridgeFileTest(unittest.TestCase):
         )
         self.assertNotIn("c1", self.bridge.records)
 
-        # 迟到的收尾事件（不带 parent_session_id）不许冒出一行可见的"已完成"。
+        # 迟到的收尾事件（不带 parent_session_id）不许凭空建出一行"已完成"。
         self.bridge.handle(
             "on_session_end", {"session_id": "c1", "platform": "tui", "completed": True}
         )
+        self.assertFalse(
+            (self.bridge.sessions_dir / "c1.json").exists(), "未知会话的收尾事件不许建行"
+        )
+
+        # 但隐藏标记还在：迟到后真开一个新回合，写出的行仍须隐藏。
+        self.bridge.handle("pre_llm_call", {"session_id": "c1", "platform": "tui"})
         self.assertTrue(read_state(self.bridge, "c1")["nested"], "写回的行仍须隐藏")
 
     def test_the_nested_marker_expires_after_the_ttl(self):
@@ -449,14 +459,85 @@ class BridgeFileTest(unittest.TestCase):
         self.assertIsNone(data["context_tokens"])
         self.assertIsNone(data["context_limit"])
 
-    def test_the_first_event_is_not_a_state_event_but_still_gets_a_sane_timer(self):
-        self.bridge.handle(
-            "post_api_request",
-            {"session_id": "local-1", "usage": {"prompt_tokens": 5}},
-        )
+    def test_the_first_event_gets_a_sane_timer(self):
+        # 种子钩子不带状态变化，但新建记录必须把 state_since 定在"现在"。
+        self.bridge.handle("on_session_start", {"session_id": "local-1", "platform": "tui"})
         data = read_state(self.bridge, "local-1")
         self.assertEqual(data["state"], "idle")
         self.assertEqual(data["state_since"], int(self.clock.t), "计时不许从 1970 起")
+
+    def test_tool_events_never_create_a_row(self):
+        # 2026-12-03 真机：feishu 会话的 post_tool_call 不带 platform，绕过了隐藏过滤，
+        # 建出一行无标题、状态恒 idle、cwd 回落到 /home/m 的幻影行（行名 `m`）。
+        self.bridge.handle("post_tool_call", {"session_id": "ghost", "tool_name": "terminal"})
+        self.bridge.handle("post_llm_call", {"session_id": "ghost"})
+        self.bridge.handle("pre_approval_request", {"session_id": "ghost", "session_key": "k"})
+        self.assertEqual(list(self.bridge.sessions_dir.glob("*.json")), [])
+        self.assertNotIn("ghost", self.bridge.records)
+
+    def test_a_hidden_platform_is_filtered_without_the_platform_field(self):
+        # 载荷里没有 platform 时，用 ctx.session_surface() 兜底；feishu 同样被隐藏。
+        bridge, ctx, clock, tmp = make_bridge(surface="feishu")
+        try:
+            bridge.handle("pre_llm_call", {"session_id": "feishu-1"})
+            bridge.handle("post_tool_call", {"session_id": "feishu-1", "tool_name": "terminal"})
+            self.assertEqual(list(tmp.sessions.glob("*.json")), [])
+            self.assertNotIn("feishu-1", bridge.records)
+        finally:
+            tmp.close()
+
+    def test_the_surface_fallback_rescues_an_event_that_lost_its_platform(self):
+        bridge, ctx, clock, tmp = make_bridge(surface="tui")
+        try:
+            bridge.handle("on_session_start", {"session_id": "local-1"})
+            data = json.loads((tmp.sessions / "local-1.json").read_text(encoding="utf-8"))
+            self.assertEqual(data["state"], "idle")
+            self.assertEqual(data["cwd"], "/mnt/d/work/example", "tui 表面照记 cwd")
+        finally:
+            tmp.close()
+
+    def test_messaging_sessions_do_not_record_the_process_cwd(self):
+        # 即便把 feishu 放出来显示，也不许把网关进程的 /home/m 记成会话目录。
+        shown = Bridge(
+            FakeCtx("/home/m", surface="feishu"),
+            self.bridge.sessions_dir,
+            now_fn=self.clock.now,
+            monotonic_fn=self.clock.mono,
+            start_thread=False,
+            hidden_platforms=(),
+        )
+        shown.start()
+        shown.handle("pre_llm_call", {"session_id": "feishu-1", "user_message": "看看进度"})
+        data = read_state(shown, "feishu-1")
+        self.assertEqual(data["cwd"], "")
+        self.assertEqual(data["display_name"], "看看进度")
+
+    def test_an_unresolvable_platform_is_not_hidden(self):
+        # 取不到平台时按"未知"处理：多列一行，绝不误藏。
+        bridge, ctx, clock, tmp = make_bridge(surface="")
+        try:
+            bridge.handle("pre_llm_call", {"session_id": "local-1"})
+            self.assertTrue((tmp.sessions / "local-1.json").exists())
+        finally:
+            tmp.close()
+
+    def test_a_new_record_adopts_the_row_another_process_already_wrote(self):
+        self.bridge.handle("pre_llm_call", {"session_id": "local-1", "platform": "tui"})
+        self.bridge.handle(
+            "on_session_end", {"session_id": "local-1", "platform": "tui", "completed": True}
+        )
+        # 另一个进程（空记录表）收到了这条会话的回合起点：不许把盘上的 done 覆盖成 idle。
+        other = Bridge(
+            FakeCtx(),
+            self.bridge.sessions_dir,
+            now_fn=self.clock.now,
+            monotonic_fn=self.clock.mono,
+            start_thread=False,
+        )
+        other.start()
+        other.records.clear()
+        other.handle("on_session_start", {"session_id": "local-1", "platform": "tui"})
+        self.assertEqual(read_state(other, "local-1")["state"], "done")
 
     def test_a_failed_write_is_retried_by_the_maintenance_pass(self):
         self.bridge.handle("pre_llm_call", {"session_id": "local-1", "platform": "tui"})

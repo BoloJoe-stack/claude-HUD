@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 CONTRACT = 1
-PLUGIN_VERSION = "1.0.4"
+PLUGIN_VERSION = "1.0.5"
 
 #: State files older than this are removed by the maintenance thread. A finished
 #: turn stays visible for half an hour — long enough to notice, short enough that
@@ -54,6 +54,23 @@ RESUME_HOOKS = frozenset({"post_approval_response", "on_human_input_resolved"})
 SEED_HOOKS = frozenset({"on_session_start", "on_session_open"})
 #: Events that remove the row.
 DELETE_HOOKS = frozenset({"on_session_reset", "on_session_finalize", "on_session_delete"})
+
+#: 只有这些钩子可以**建行**（给未知 `session_id` 新建记录）。
+#:
+#: 2026-12-03 真机根因：Hermes 的钩子载荷里**只有一部分带 `platform`**
+#: （`pre_llm_call` / `on_session_start` / `on_session_end` / `post_api_request` /
+#: `post_llm_call` 带；`post_tool_call` 与审批钩子不带，见 `model_tools.py` 的
+#: `_CallIds` 与 `_fire_approval_hook`）。原先"任何事件都能建行"，于是被
+#: `hidden_platforms` 隐藏的 IM 会话（`feishu`）每跑一次工具就建出一行：无标题、`cwd` 回落成
+#: 网关终端目录（`/home/m` → 行名 `m`）、状态恒 `idle`（能改成 `working` 的
+#: `pre_llm_call` 带 platform 被过滤掉了）。这条规则把"存在性"只交给真正的回合起点。
+CREATING_HOOKS = frozenset({"pre_llm_call", "on_session_start"})
+
+#: 只有这些表面有"会话自己的工作目录"。消息平台与未知表面的 `ctx.session_cwd()`
+#: 会回落到 profile 的终端目录（网关进程的 `/home/m`），写进 `cwd` 会让 HUD 的
+#: 无标题回落显示成 `m`。
+LOCAL_SURFACES = frozenset({"cli", "tui", "desktop", "acp"})
+
 
 HOOKS = (
     "pre_llm_call",
@@ -413,9 +430,12 @@ class Bridge:
         sid = safe_id(kw.get("session_id"))
         if sid is None:
             return
-        raw_platform = kw.get("platform")
-        platform = raw_platform if isinstance(raw_platform, str) else ""
-        if platform in HIDDEN_SURFACES or platform in self.hidden_platforms:
+        platform = self._platform(kw)
+        # 空串 = 这个钩子既没带 `platform`、`ctx.session_surface()` 也取不到（在回合
+        # 作用域之外）。此时**不隐藏** —— 宁可多列一行，不可把真会话藏起来。
+        if platform and (
+            platform in HIDDEN_SURFACES or platform in self.hidden_platforms
+        ):
             return
 
         # 只是"被打开"不算在跑。`on_session_open` 在 TUI 后端启动、切标签、恢复上次会话时
@@ -463,10 +483,17 @@ class Bridge:
         with self._lock:
             rec = self.records.get(sid)
             if rec is None:
-                rec = Record(sid)
+                # 未知会话：只有回合起点类钩子可以建行。`post_tool_call` 等事件
+                # 不足以证明"这是一次真回合"，建行会造出无标题的幻影行（2026-12-03）。
+                if hook not in CREATING_HOOKS:
+                    return
+                # 先认领盘上已有的行：同一会话可能由另一个 Hermes 进程（网关 / 面板
+                # 宿主）写过，直接新建会把它覆盖成默认的 `idle`。
+                rec = self._adopt_or_new(sid)
                 # 新记录从"现在"起算 idle：否则首个事件若不是状态事件
                 # （post_api_request / post_tool_call），HUD 会显示约 56 年的计时。
-                rec.state_since = int(now)
+                if rec.state_since == 0:
+                    rec.state_since = int(now)
                 self.records[sid] = rec
             changed = False
 
@@ -476,9 +503,13 @@ class Bridge:
                 rec.nested = True
                 self._nested_ids[sid] = now
 
-            cwd = self._session_cwd()
-            if cwd and not rec.cwd:
-                rec.cwd = cwd
+            # 只给有自己工作目录的表面记 cwd。消息平台的 `ctx.session_cwd()` 回落到
+            # 网关进程的终端目录（真机：`/home/m`），记下来只会让 HUD 的无标题回落
+            # 显示成 `m`。
+            if platform in LOCAL_SURFACES:
+                cwd = self._session_cwd()
+                if cwd and not rec.cwd:
+                    rec.cwd = cwd
 
             if hook == "pre_llm_call":
                 name = simplify_title(kw.get("user_message"))
@@ -658,6 +689,37 @@ class Bridge:
                 pass
 
     # ---- 辅助 -------------------------------------------------------------
+
+    def _platform(self, kw: dict) -> str:
+        """钩子所属平台：载荷字段优先，缺失时问 `ctx.session_surface()`。
+
+        `post_tool_call` 与审批钩子的载荷里没有 `platform`（2026-12-03 在 Hermes
+        0.23.4 源码里逐处核对过），而它们确实在某个会话的回合里执行 ——
+        `ctx.session_surface()` 能给出同一个答案（`feishu` / `tui` / `cli` …）。
+        两者都取不到时返回空串，调用方按"未知"处理（不隐藏）。
+        """
+        raw = kw.get("platform")
+        if isinstance(raw, str) and raw:
+            return raw
+        try:
+            surface = self.ctx.session_surface()
+        except Exception:  # noqa: BLE001 - 老版本/隔离宿主没有这个方法
+            return ""
+        return surface if isinstance(surface, str) else ""
+
+    def _adopt_or_new(self, session_id: str) -> Record:
+        """建行前先认领盘上已有的记录（同一会话可能被另一个 Hermes 进程写过）。"""
+        try:
+            data = json.loads(
+                self._target(session_id).read_text(encoding="utf-8")
+            )
+            if isinstance(data, dict) and data.get("provider") == "hermes":
+                rec = record_from_json(data)
+                if rec is not None and rec.session_id == session_id:
+                    return rec
+        except Exception:  # noqa: BLE001 - 读不到/坏文件都按"没有旧记录"处理
+            pass
+        return Record(session_id)
 
     def _session_cwd(self) -> str:
         try:
