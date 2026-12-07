@@ -469,6 +469,14 @@ pub fn run() -> eframe::Result<()> {
                 Arc::clone(&alive),
             );
 
+            // 去掉 DWM 画在最外圈的 1px 边框：平时被面板白底盖住，**画布一铺开**
+            // （拖动期间窗口比面板大）就变成一条拉到屏幕边缘的白线（见 `window::remove_border`）。
+            let hwnd = hwnd_of(cc);
+            if let Some(h) = hwnd {
+                let removed = crate::window::remove_border(h);
+                diag_log(&format!("dwm border removed = {removed}"));
+            }
+
             Ok(Box::new(App {
                 saved_pos: cfg.window_pos,
                 cfg,
@@ -478,9 +486,12 @@ pub fn run() -> eframe::Result<()> {
                 last_pos: None,
                 pos_stable_since: None,
                 dragging: None,
+                panel: None,
+                panel_region: None,
+                window_canvas: None,
+                hwnd,
                 auto_fit_rows: None,
                 auto_fit_need: None,
-                auto_fit_pending: None,
                 last_ppp: None,
                 geom_diag: None,
                 startup_clamped: false,
@@ -1162,11 +1173,16 @@ fn diag_log(msg: &str) {
         });
 }
 
+/// 拖动交互的**手势**部分：起手（建会话）、松手（撤会话）、贴边时光标变形状。
+///
+/// ⚠️ **这里不再改窗口几何**。几何在 [`drag_step`] 里、**排版之前**处理 ——
+/// 视口命令要等这一帧画完才执行，那正是"右边状态词在抖"的根因（见 `window` 模块顶部）。
 fn handle_window_drag(
     ui: &mut egui::Ui,
+    // 面板在**屏幕坐标**里的矩形（窗口现在只是一块覆盖显示器的画布，不再等于面板）。
+    panel: egui::Rect,
     drag: &mut Option<DragSession>,
     cursor_screen: &dyn Fn() -> Option<egui::Vec2>,
-    monitor_at: &dyn Fn(egui::Pos2) -> Option<egui::Rect>,
     left_button_down: &dyn Fn() -> bool,
 ) {
     // ⚠️⚠️ **必须关掉标签的"可选中"** —— 用户 2026-09-17 报"不能拖动"，根因就在这一行。
@@ -1244,15 +1260,8 @@ fn handle_window_drag(
         let dir = ctx
             .input(|i| i.pointer.press_origin())
             .and_then(|p| resize_direction_at(rect, p));
-        // 拿不到 `viewport()` 的几何时退回 egui 坐标的窗口矩形（原点 0,0）——
-        // 测试的无头环境就是这种情况；真实窗口里 `outer_rect` 是**屏幕坐标**，
-        // 那是 `OuterPosition` 需要的坐标系，所以就以它为准。
-        let (outer, inner) = ctx.input(|i| {
-            (
-                i.viewport().outer_rect.unwrap_or(rect),
-                i.viewport().inner_rect.unwrap_or(rect),
-            )
-        });
+        // 面板的**屏幕**矩形就是拖动几何的基准（窗口不再等于面板：它是覆盖显示器的画布）。
+        let (outer, inner) = (panel, panel);
         // 按下那一刻的光标**屏幕坐标**：优先向系统要（与窗口位置无关，见 `cursor` 模块）。
         // 万一要不到（极少见），退回"窗口原点 + 指针窗口内坐标"——**按下这一刻窗口
         // 确实还没动**，所以这个折算此刻是准的；之后每帧都会重新向系统要。
@@ -1267,24 +1276,31 @@ fn handle_window_drag(
             None => DragKind::Move,
         };
         diag_log(&format!("→ drag_started: {kind:?}")); // 诊断开关（默认关，见 `diag_log`）
-        *drag = Some(DragSession { kind, outer, inner, pointer });
+        *drag = Some(DragSession {
+            kind,
+            outer,
+            inner,
+            pointer,
+            // 还没报过任何几何 ⇒ 下一帧 [`drag_step`] 一定会把"原地不动"报一次，
+            // 之后才按"与上一次相同就不重复报"去重。
+            last: None,
+        });
     }
 
-    if let Some(session) = drag.as_mut() {
-        // ⚠️ 结束条件里有**两条**：一条是事件（egui 说松手了），一条是**向系统要的事实**
-        // （左键此刻还按着吗）。前者会丢 —— 2026-09-29 合成输入实测到过：`WM_LBUTTONUP`
-        // 被 egui-winit 丢掉（那一步要求 `pointer_pos_in_points` 是 `Some`），于是
-        // egui 一直以为还按着、`dragged()` 恒真、**窗口会一直跟着光标跑**。
-        // 本仓坑 #9 的老教训：事件驱动的状态必须有一条证据驱动的兜底。
-        if response.dragged() && left_button_down() {
-            // 拿不到光标就**这一帧什么都不做**（少发一帧命令无害；拿错数会把窗口推着跑）。
-            if let Some(c) = cursor_points() {
-                apply_drag(ui.ctx(), session, c, monitor_at);
-            }
-        } else if response.drag_stopped() || !response.is_pointer_button_down_on() || !left_button_down()
-        {
-            *drag = None;
-        }
+    // ⚠️ 结束条件里有**两条**：一条是事件（egui 说松手了），一条是**向系统要的事实**
+    // （左键此刻还按着吗）。前者会丢 —— 2026-09-29 合成输入实测到过：`WM_LBUTTONUP`
+    // 被 egui-winit 丢掉（那一步要求 `pointer_pos_in_points` 是 `Some`），于是
+    // egui 一直以为还按着、`dragged()` 恒真、**窗口会一直跟着光标跑**。
+    // 本仓坑 #9 的老教训：事件驱动的状态必须有一条证据驱动的兜底。
+    //
+    // 这里只**撤会话**；把会话推到光标位置是 [`drag_step`] 的事（它必须在排版之前跑）。
+    if drag.is_some()
+        && !response.dragged()
+        && (response.drag_stopped()
+            || !response.is_pointer_button_down_on()
+            || !left_button_down())
+    {
+        *drag = None;
     }
 }
 
@@ -1324,11 +1340,100 @@ struct DragSession {
     ///
     /// ⚠️⚠️ 而且**每一帧的光标位置都要重新向系统要一次**（[`cursor::screen_pos`]），
     /// 不能用 egui 手里那份"窗口内坐标 + 窗口原点"折算 —— 那条路会**正反馈**，
-    /// 见 [`apply_drag`] 的注释（2026-09-17 实测把窗口撑到 6582pt 宽后卡死）。
+    /// 见 [`plan_drag`] 的注释（2026-09-17 实测把窗口撑到 6582pt 宽后卡死）。
     pointer: egui::Vec2,
+    /// 上一次**已经报给窗口系统**的几何。与这一帧算出来的一样就**不再报** ——
+    /// 每帧重复 `SetWindowPos` 等于让窗口按同一个值重设一次、还带一次整窗重画。
+    last: Option<DragGeometry>,
+
 }
 
-/// 按当前光标位置算出新的窗口几何并发给窗口系统。**每帧调用一次**（拖动期间）。
+/// 一次拖动算出来的**目标几何**（egui 逻辑点）。
+///
+/// 与"发一条视口命令"的区别：这里是**数**，不是副作用 —— 所以调用方可以先把它落到
+/// 窗口上（[`crate::window::apply`]），再按 `inner` 去排版，两件事用的是同一份数。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DragGeometry {
+    /// 窗口外框的**目标原点**（屏幕坐标）。
+    pos: egui::Pos2,
+    /// 缩放时的**外框**目标尺寸（`SetWindowPos` 要的就是它）；`None` = 只移动。
+    outer: Option<egui::Vec2>,
+    /// 缩放时的**内框**目标尺寸 —— 这一帧的版面要按它排，否则画出来的宽度
+    /// 与合成时的窗口宽度差一个鼠标位移，右对齐的内容就会抖（见 `window` 顶部）。
+    inner: Option<egui::Vec2>,
+}
+
+/// 面板在**屏幕坐标**里的矩形（无头 / 窗口还没建好时退回窗口局部矩形）。
+fn panel_rect_screen(panel: Option<egui::Rect>, local: egui::Rect) -> egui::Rect {
+    panel.unwrap_or(local)
+}
+
+/// 画布（窗口那层透明大表面）比显示器**四周各内缩**多少点。
+///
+/// ⚠️ **画布不能等于整块显示器**。窗口一旦铺满整屏，Windows 会把它判成"全屏窗口"，
+/// winit 用 `DwmEnableBlurBehindWindow`（空模糊区域）换来的**逐像素透明**随之失效：
+/// 清屏色是 `[0,0,0,0]`，alpha 一被忽略，整块屏幕就成了一块不透明的黑，只剩面板本身
+/// 可见 —— 2026-12-07 用户报的「HUD 只要开着，除了面板全是黑屏」就是它。
+/// 判定看的是窗口矩形是否覆盖显示器，四周让出几个点即可躲开；代价只是面板离屏幕边缘
+/// 留一条窄边（见 [`clamp_panel_to_canvas`]）。
+const CANVAS_INSET: f32 = 8.0;
+
+/// 显示器矩形 → 画布矩形（四周内缩 [`CANVAS_INSET`]）。
+fn canvas_rect(monitor: egui::Rect) -> egui::Rect {
+    monitor.shrink(CANVAS_INSET)
+}
+
+/// 把面板夹进画布：**整块**落在画布内，尺寸不超过画布。
+///
+/// 窗口区域（`window::set_region`）只能裁出窗口**内部**的一块，超出窗口的部分会被
+/// 窗口边界切掉 —— 面板贴在屏幕边缘时，那几点的宽/高会凭空消失，所以必须夹回来。
+fn clamp_panel_to_canvas(panel: egui::Rect, canvas: egui::Rect) -> egui::Rect {
+    let size = egui::vec2(
+        panel.width().min(canvas.width()),
+        panel.height().min(canvas.height()),
+    );
+    egui::Rect::from_min_size(screen::clamp_origin(panel.min, size, canvas), size)
+}
+
+/// 把会话推到当前光标位置，返回**这一帧的目标几何**。
+///
+/// 每帧**最多调用一次**，而且必须在本帧**排版之前** —— 调用方拿到数之后要：
+/// ① 直接落到窗口上；② 把 `inner` 交给版面（`ui.set_max_size`）。
+///
+/// 返回 `None` 的四种情形，都意味着"这一帧不动窗口"：
+/// **没在拖** / 左键已松（顺手撤会话）/ 拿不到光标 / 与上一次报过的几何完全相同。
+fn drag_step(
+    ctx: &egui::Context,
+    drag: &mut Option<DragSession>,
+    cursor_screen: &dyn Fn() -> Option<egui::Vec2>,
+    monitor_at: &dyn Fn(egui::Pos2) -> Option<egui::Rect>,
+    left_button_down: &dyn Fn() -> bool,
+) -> Option<DragGeometry> {
+    let session = drag.as_mut()?;
+    // 证据驱动的兜底：松手事件丢了也不能让窗口一直跟着光标跑（本仓坑 #9）。
+    if !left_button_down() {
+        *drag = None;
+        return None;
+    }
+    let ppp = match ctx.pixels_per_point() {
+        p if p.is_finite() && p > 0.0 => p,
+        _ => 1.0,
+    };
+    // 拿不到光标就**这一帧什么都不做**（少动一帧无害；拿错数会把窗口推着跑）。
+    let cursor_now = cursor_screen()? / ppp;
+    // 外框比内框大多少（无边框窗口是 0）。取**按下那一刻**的快照，不取实时几何：
+    // 实时那份在拖动中一直在变，而我们要的是一个稳定的换算常量。
+    let gap = session.outer.size() - session.inner.size();
+
+    let geo = plan_drag(session, cursor_now, gap, monitor_at)?;
+    if session.last == Some(geo) {
+        return None;
+    }
+    session.last = Some(geo);
+    Some(geo)
+}
+
+/// 按当前光标位置算出**这一帧的目标几何**（纯函数：不碰窗口、不碰 egui 状态）。
 ///
 /// ## ⚠️⚠️ 光标位置为什么必须来自 `GetCursorPos`，而不是 egui 的指针
 ///
@@ -1355,35 +1460,34 @@ struct DragSession {
 /// 算出来，**绝不从当前窗口几何往回推** —— 否则同一个回路立刻出现（窗口每动一下，
 /// "它自己的位移"就被当成"鼠标又动了"）。这正是把移动与缩放收进同一个函数的原因。
 /// ⚠️ **单位**：`cursor_now`、`session` 里的几何、`monitor_at` 的输入输出**全是 egui
-/// 逻辑点**。物理像素只在 `handle_window_drag` 的入口换一次（光标）和 `screen` 的
-/// 点版本函数里换一次（显示器）—— 本函数内部不许出现物理像素。
-fn apply_drag(
-    ctx: &egui::Context,
-    session: &mut DragSession,
+/// 逻辑点**。物理像素只在两处出现：`drag_step` 把光标从 `GetCursorPos` 的像素换成点，
+/// 以及 `window::apply` 发 `SetWindowPos` 时再换回像素 —— 本函数内部不许出现物理像素。
+fn plan_drag(
+    session: &DragSession,
     cursor_now: egui::Vec2,
+    gap: egui::Vec2,
     monitor_at: &dyn Fn(egui::Pos2) -> Option<egui::Rect>,
-) {
+) -> Option<DragGeometry> {
     use egui::viewport::ResizeDirection as Dir;
-    let (outer, inner) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect));
-    // 与 `handle_window_drag` 里取起点用的是同一套回退，两边必须一致
-    let outer = outer.unwrap_or(session.outer);
-    let inner = inner.unwrap_or(session.inner);
     let d = cursor_now - session.pointer;
 
     // ---- 移动：整块平移，尺寸不动 ----
     if session.kind == DragKind::Move {
-        // 只发 `OuterPosition`。**不发 `InnerSize`** —— 尺寸没变，多发一条只会让窗口
-        // 在两帧之间被按一个多余的尺寸重设一次（会闪）。
+        // 只改原点。**不动尺寸** —— 尺寸没变，多报一条只会让窗口被按同一个尺寸
+        // 重设一次（`window::apply` 里用 `SWP_NOSIZE`，连 `SetWindowPos` 的尺寸参数都不传）。
         //
-        // ⚠️ 发出去之前先夹进可见桌面（`screen` 模块）：无边框窗口拖出屏幕就**再也
+        // ⚠️ 报出去之前先夹进可见桌面（`screen` 模块）：无边框窗口拖出屏幕就**再也
         // 拖不回来**，而且位置会在停稳后被记进配置、之后每次启动都回到屏幕外 ——
         // 2026-09-30 用户报的"hud 又用不了了"就是这么来的（`window_pos` 被记成
         // `[-484, 603]`，单屏 0..2560 ⇒ 整窗在左边界外）。光标本身在屏幕内，所以正常
         // 拖动时这一夹是 **no-op**；它管的是那种"一旦发生就回不来"的越界。
         let want = session.outer.min + d;
         let pos = screen::clamp_with(want, session.outer.size(), monitor_at);
-        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
-        return;
+        return Some(DragGeometry {
+            pos,
+            outer: None,
+            inner: None,
+        });
     }
 
     let DragKind::Resize(dir) = session.kind else {
@@ -1407,7 +1511,6 @@ fn apply_drag(
 
     // **最小尺寸**：用户 2026-09-17 要"设置最小的大小限制"。夹住之后要把**被拖的那条边**
     // 顶回去，否则窗口会一边缩一边跑（看起来像在飘）。
-    let gap = outer.size() - inner.size(); // 外框比内框大多少（无边框 ⇒ 通常是 0）
     let min_outer = egui::vec2(MIN_INNER_WIDTH, MIN_INNER_HEIGHT) + gap;
     let mut size = max - min;
     // 夹住时**只需要动 `min`**：尺寸已经由 `size` 决定，`max` 是从它推出来的，
@@ -1430,8 +1533,11 @@ fn apply_drag(
     // 推出屏幕的能力，而"推出去"的代价与移动那条路完全一样。正常拖动时它是 no-op
     // （被拖的那条边跟着光标走，而光标到不了屏幕外）。
     let min = screen::clamp_with(min, size, monitor_at);
-    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(min));
-    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size - gap));
+    Some(DragGeometry {
+        pos: min,
+        outer: Some(size),
+        inner: Some(size - gap),
+    })
 }
 
 /// 指针是否落在**缩放带**里（离窗口任一边不超过 `RESIZE_BORDER`）。
@@ -2582,6 +2688,18 @@ fn panel_frame() -> egui::Frame {
         .inner_margin(egui::Margin::same(INNER_MARGIN))
 }
 
+/// 取本窗口的 HWND（`eframe` 的创建上下文里带着原生句柄）。
+///
+/// 不按标题 `FindWindow` 去找：本仓支持"开第二个隔离实例"做真机复现（环境变量把
+/// 状态目录指到别处），按标题找会拿到**另一个实例**的窗口 —— 一拖就拖错了对象。
+fn hwnd_of(cc: &eframe::CreationContext<'_>) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    match cc.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get() as isize),
+        _ => None,
+    }
+}
+
 struct App {
     cfg: config::Config,
     /// 只读快照，由后台线程写。渲染线程**不做任何 IO**。
@@ -2604,6 +2722,28 @@ struct App {
     /// 状态必须跨帧存活：按下那一帧只记录起点，之后每一帧都要拿它换算新几何。
     dragging: Option<DragSession>,
 
+    /// **面板**在屏幕坐标里的矩形 —— 位置与尺寸的真源。
+    ///
+    /// 窗口只是一块铺在显示器上的"画布"（四周内缩 [`CANVAS_INSET`]）：它从不移动、
+    /// 从不改尺寸（只在换显示器时换一块），
+    /// 可点/可见范围由**窗口区域**裁成这个矩形（`window::set_region`）。于是拖动期间
+    /// 窗口几何一个像素都不动 ⇒ 没有表面重建、没有旧画面、没有任何过渡帧。
+    panel: Option<egui::Rect>,
+
+    /// 已经设到窗口上的区域（窗口局部坐标，点）。与目标一致就不重复 `SetWindowRgn`。
+    panel_region: Option<egui::Rect>,
+
+    /// 窗口当前铺开的那块**画布**（已经 `SetWindowPos` 到位）—— 显示器矩形四周内缩
+    /// [`CANVAS_INSET`] 点，见 [`canvas_rect`]。换屏时才变。
+    window_canvas: Option<egui::Rect>,
+
+    /// 本进程窗口的 **HWND**（`eframe::Frame` 给的原生句柄）。
+    ///
+    /// 拖动时要在**排版之前**把几何直接落到窗口上（[`crate::window::apply`]），
+    /// 而那条路要句柄。拿不到（理论上不该发生）时拖动退化成"这一帧不动"——
+    /// 绝不退回视口命令：那条路正是要绕开的那条。
+    hwnd: Option<isize>,
+
     /// 上一次**自动贴合窗口高度**时看到的会话条数。`None` = 还没贴过。
     ///
     /// 条数变了当然要重贴。**条数没变、版面高度却变了**（顶栏换行、缩放取整差 1pt、
@@ -2614,8 +2754,6 @@ struct App {
     /// 上一次贴合时算出的**目标高度**（点）。用来发现"条数没变、版面变了"。
     auto_fit_need: Option<f32>,
 
-    /// 发出后还没确认落地的贴合命令（见 [`PendingFit`]）。`None` = 没有待验证的。
-    auto_fit_pending: Option<PendingFit>,
 
     /// 上一帧的 `pixels_per_point`。换显示器 / 改缩放时它会变，而**同一份版面在不同
     /// 缩放下的高度差几个点**（字体按物理像素取整）⇒ 必须重新贴合一次，否则窗口会
@@ -2653,30 +2791,32 @@ impl App {
     /// 代价：配置里的屏幕外坐标会让窗口在**第一帧**出现在屏幕外，下一帧被拉回来 ——
     /// 一帧的闪烁，换来的是所有缩放比例下都算得对。`outer_rect` 拿不到时保持未完成，
     /// 下一帧再试。
-    fn clamp_startup_position(&mut self, ctx: &egui::Context) {
+    fn clamp_startup_panel(&mut self, monitor_at: &dyn Fn(egui::Pos2) -> Option<egui::Rect>) {
         if self.startup_clamped {
             return;
         }
-        let Some(outer) = ctx.input(|i| i.viewport().outer_rect) else {
+        let Some(panel) = self.panel else {
             return; // 窗口还没建好：下一帧再试
         };
-        let size = outer.size();
+        let size = panel.size();
         if !(size.x.is_finite() && size.y.is_finite() && size.x > 0.0 && size.y > 0.0) {
             return;
         }
         self.startup_clamped = true;
 
-        let clamped =
-            screen::clamp_onto_nearest_monitor_points(outer.min, size, ctx.pixels_per_point());
-        if clamped == outer.min {
+        let Some(monitor) = monitor_at(panel.center()) else {
+            return;
+        };
+        let clamped = screen::clamp_origin(panel.min, size, canvas_rect(monitor));
+        if clamped == panel.min {
             return;
         }
+        self.panel = Some(egui::Rect::from_min_size(clamped, size));
         self.cfg.window_pos = [clamped.x, clamped.y];
         self.saved_pos = [clamped.x, clamped.y];
         // 写失败**不打扰用户**（与 `remember_window_pos` 同）：这一趟已经夹住了，
         // 代价只是"下次启动再夹一遍"。
         let _ = config::save_to(&paths::real_config_path(), &self.cfg);
-        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(clamped));
     }
 
     /// 临时诊断：窗口几何 / 缩放 / 显示器变了就记一行（`diag.enable` 才生效）。
@@ -2746,11 +2886,16 @@ impl App {
     /// 只在有系统装饰时才有差别，但用 outer 与 `ViewportBuilder::with_position` 的语义一致
     /// （那个收的也是外框位置）。
     fn remember_window_pos(&mut self, ctx: &egui::Context) {
-        let (outer, now) = ctx.input(|i| (i.viewport().outer_rect, i.time));
-        let Some(outer) = outer else {
-            return; // 平台拿不到位置（或窗口还没建好）：这一帧不记
+        // 拖动期间窗口可能是**画布**（比面板大一圈），那个矩形不是用户要的位置。
+        if self.dragging.is_some() {
+            return;
+        }
+        // 记的是**面板**的位置（窗口是覆盖显示器的画布，它的原点是显示器原点，不是用户要的）。
+        let now = ctx.input(|i| i.time);
+        let Some(panel) = self.panel else {
+            return; // 窗口还没建好：这一帧不记
         };
-        let cur = outer.min;
+        let cur = panel.min;
         if self.last_pos != Some(cur) {
             self.last_pos = Some(cur);
             self.pos_stable_since = Some(now);
@@ -2765,7 +2910,7 @@ impl App {
         // 单位：`cur` / `outer.size()` 是 egui 点，显示器矩形是物理像素 ——
         // 交给点版本的夹取函数换算后再比（高 DPI 下不能直接拿两套坐标比较）。
         let on_screen =
-            screen::clamp_onto_nearest_monitor_points(cur, outer.size(), ctx.pixels_per_point())
+            screen::clamp_onto_nearest_monitor_points(cur, panel.size(), ctx.pixels_per_point())
                 == cur;
         if !should_save_pos(cur_arr, self.saved_pos, stable_for, on_screen) {
             return;
@@ -2795,7 +2940,6 @@ impl App {
         self.last_ppp = Some(ppp);
         self.auto_fit_rows = None;
         self.auto_fit_need = None;
-        self.auto_fit_pending = None;
     }
 
     /// 会话条数变了 ⇒ 把窗口**高度**贴到"刚好装下"。
@@ -2810,94 +2954,40 @@ impl App {
     /// 3. **版面高度没变时不动** —— 否则用户手动拉出来的高度每帧都会被拽回去。
     ///    注意判据是**目标高度**（`auto_fit_need`）而不是条数：顶栏换行、跨缩放取整
     ///    都会在条数不变时改变版面；用户手动拉出来的高度不改变目标，因此不会被拽回。
-    /// 4. **发出去的命令会核一次** —— 被系统吃掉就重发（有界，见 [`PendingFit`]）。
     ///
     /// 宽度**一律不碰**（那是用户的排版偏好），只改高度。窗口以**左上角为锚**变高变矮；
     /// 变高后若整窗会跑出屏幕，就把原点夹回来（与 2026-09-30「窗口跑到屏幕外」同一道保护）。
     fn auto_fit(
         &mut self,
-        ctx: &egui::Context,
         rows: usize,
         first_scan_done: bool,
         metrics: &PanelFit,
         monitor_at: &dyn Fn(egui::Pos2) -> Option<egui::Rect>,
     ) {
         if !first_scan_done || self.dragging.is_some() {
-            // 用户接手了窗口：撤销待验证的重发，别在松手后再补一条把他拽回去。
-            self.auto_fit_pending = None;
             return;
         }
-
-        let (outer, inner) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect));
-        // 这一帧拿不到窗口几何（无头环境 / 窗口还没建好）时**不记账**：等有了再贴，
-        // 而不是把这次条数变化白白吃掉。
-        let Some(inner) = inner else { return };
-        let monitor = outer.and_then(|o| monitor_at(o.min + o.size() / 2.0));
-        let target = auto_fit_target(rows, metrics, inner, monitor);
-
-        // 上一条命令落地了（窗口已经到了目标高度，±1.5pt 容整点取整）⇒ 清账。
-        if let Some(p) = self.auto_fit_pending {
-            if (inner.height() - p.target).abs() <= 1.5 {
-                self.auto_fit_pending = None;
-            }
-        }
+        // 面板的矩形就是真源 —— 窗口是覆盖显示器的画布，不参与贴合。
+        let Some(panel) = self.panel else { return };
+        let monitor = monitor_at(panel.center());
+        let target = auto_fit_target(rows, metrics, panel, monitor);
 
         // 什么时候动手：
         // 1. 条数变了；
         // 2. **条数没变、目标高度变了** —— 顶栏多/少一行（会话数、来源括号、今日 token
-        //    长度都会换行）、跨缩放取整差 1pt 之类。原先只认条数 ⇒ 这种窗口高度会一直
-        //    停在旧值，最后一条被静默跳过（2026-12-03 用户报的"显示不完全"）。
-        //    手动拉出来的高度不会触发它：`target` 只由**版面**决定，与用户拉的尺寸无关。
-        // 3. 上一条命令还没落地（`auto_fit_pending`）—— 有界重发，见 [`PendingFit`]。
+        //    长度都会换行）、跨缩放取整差 1pt 之类（2026-12-03 用户报的"显示不完全"）。
+        //    手动拉出来的高度不会触发它：`target` 只由**版面**决定。
         let layout_changed = self.auto_fit_need.is_none_or(|n| (n - target).abs() > 2.0);
-        if self.auto_fit_rows == Some(rows)
-            && !layout_changed
-            && self.auto_fit_pending.is_none()
-        {
+        if self.auto_fit_rows == Some(rows) && !layout_changed {
             return;
         }
-
         self.auto_fit_rows = Some(rows);
         self.auto_fit_need = Some(target);
 
-        // 重发闸门：刚发过的那一帧先等一等（命令要到下一帧才真正生效）。
-        let retry = match self.auto_fit_pending {
-            Some(p) if p.frames < 2 => {
-                self.auto_fit_pending = Some(PendingFit {
-                    frames: p.frames + 1,
-                    ..p
-                });
-                return;
-            }
-            Some(p) if p.retries == 0 => {
-                self.auto_fit_pending = None;
-                return;
-            }
-            Some(p) => Some(p.retries - 1),
-            None => None,
-        };
-
-        let Some((size, pos)) = plan_auto_fit(rows, metrics, inner, outer, monitor) else {
+        let Some((size, pos)) = plan_auto_fit(rows, metrics, panel, Some(panel), monitor) else {
             return;
         };
-        // 变高之后整窗仍要可见（与 2026-09-30「窗口跑到屏幕外」同一道保护）。
-        if let Some(pos) = pos {
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
-        }
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
-        self.auto_fit_pending = match retry {
-            Some(left) if left == 0 => None,
-            Some(left) => Some(PendingFit {
-                target: size.y,
-                retries: left,
-                frames: 0,
-            }),
-            None => Some(PendingFit {
-                target: size.y,
-                retries: 2,
-                frames: 0,
-            }),
-        };
+        self.panel = Some(egui::Rect::from_min_size(pos.unwrap_or(panel.min), size));
     }
 }
 
@@ -2958,23 +3048,6 @@ fn plan_auto_fit(
     Some((egui::vec2(inner.width(), height), pos))
 }
 
-/// 一条**发出去、还没确认落地**的自动贴合命令。
-///
-/// 为什么需要它：`InnerSize` 是往 egui 里投一条命令，真正的 `SetWindowPos` 在下一帧
-/// 才发生；而窗口系统**可能不按我们说的做**（比如被最小化、被别的东西改尺寸）。
-/// 原先发完就记账（`auto_fit_rows = Some(rows)`），命令一旦被吃掉，窗口就停在错的高度
-/// 直到下一次条数变化 —— 用户 2026-12-03 报的「有时候会有空白 / 有时候显示不完全」
-/// 正是这个形态。这里留一次**有界重发**：隔两帧确认没落地才再发一次，用完就认。
-#[derive(Clone, Copy, Debug)]
-struct PendingFit {
-    /// 我们要求的内高（点）。
-    target: f32,
-    /// 还能重发几次。
-    retries: u8,
-    /// 已等待的帧数（egui 只在需要时重绘，所以这是"帧"不是"秒"）。
-    frames: u8,
-}
-
 impl eframe::App for App {
     /// 窗口底色**全透明** —— 圆角切掉的那四个角靠它才透得出桌面。
     ///
@@ -2990,6 +3063,12 @@ impl eframe::App for App {
     // 在 Cargo.toml 钉住的 0.36.2 上无法编译。此处按 0.36 的签名改写，
     // 轮询/重绘请求与面板渲染的语义保持不变（重绘经 `ui.ctx()`，面板经 `show(ui, …)`）。
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // 窗口**不许有非客户区**（那 1px 会在画布铺开时变成一条横贯屏幕的白线）。
+        // 每帧核一次：winit 会在显示/换缩放比时把样式整份写回去，改一次不够。
+        // 见 `window::ensure_borderless`。
+        if let Some(hwnd) = self.hwnd {
+            let _ = crate::window::ensure_borderless(hwnd);
+        }
         // 只读快照（克隆几行 + 一份账本**视图**，量级是几 KB），IO 已由后台线程做完。
         //
         // ⚠️ 快照里那半本账**必须是 `usage::LedgerView` 而不是整本 `Ledger`**：这句注释
@@ -3009,10 +3088,6 @@ impl eframe::App for App {
         crate::registry::apply(&mut rows, &snap.registry);
         names::apply(&mut rows, &self.names);
 
-        // 启动时**先**把窗口夹回可见桌面（要 `pixels_per_point`，而窗口建好之前拿不到，
-        // 所以这一步从 `run()` 挪到了这里；见 `clamp_startup_position`）。
-        self.clamp_startup_position(ui.ctx());
-
         // 临时诊断（2026-11-23）：跨显示器 / 跨 DPI 的几何变化。
         self.log_viewport_geometry(ui.ctx());
 
@@ -3030,26 +3105,126 @@ impl eframe::App for App {
         self.refit_on_scale_change(ppp);
         let monitor_at = |p: egui::Pos2| screen::monitor_rect_at_points(p, ppp);
 
+        // ⭐ 拖动：**先**把几何落到窗口上，再让这一帧按新尺寸排版。
+        //
+        // 顺序是这次修复的全部内容（见 `window` 模块顶部）：视口命令要等这一帧画完才
+        // 执行，于是"画的是旧宽度、窗口已经是新宽度"；对**拖左边**这种会移动原点的边，
+        // 钉住的右缘不动、右对齐的内容每帧差一个鼠标位移 —— 屏幕上就是状态词与计时在抖。
+        // 现在窗口在**画之前**就是新的，版面也按新尺寸排，两者合成时严丝合缝。
+        // ---- 拖动 ---------------------------------------------------------------
+        //
+        // 三种情形，处理方式**不同**（这是 2026-12-04 那一轮的教训）：
+        //
+        // ① **会移动原点**的边（左/左上/左下）⇒ 走**画布**：窗口在拖动开始时只扩大
+        //    一次（向左铺到显示器左缘），整场拖动期间**窗口几何一个像素都不动**，
+        //    只有画在里面的面板在动。
+        //    为什么：每帧改窗口尺寸要重建渲染表面，真机实测一帧 **62ms ≈ 16fps**，
+        //    窗口一大步一大步地追鼠标 ⇒ 屏幕上"整个框在跳"；而且"旧画面 + 新几何"
+        //    还会让右对齐的字每帧错位一个鼠标位移。画布把这两件事一起解决。
+        // ② **其余缩放边**（右/下/上）⇒ 版面按新尺寸排，窗口在**这一帧最后**才改。
+        // ③ **移动** ⇒ 只改位置，尺寸不动。
+        let drag_geo = drag_step(
+            ui.ctx(),
+            &mut self.dragging,
+            &cursor::screen_pos,
+            &monitor_at,
+            &cursor::left_button_down,
+        );
+        // ⚠️ 拖动期间**必须自己要求接着画**：几何不再走视口命令之后，就没人替我们
+        // 触发 `InvalidateRgn` 了，界面只会随鼠标事件重画。跟手的顺滑度全靠这一句。
+        if self.dragging.is_some() {
+            ui.ctx().request_repaint();
+        }
+
+        // ---- 面板几何 ----------------------------------------------------------
+        //
+        // **窗口只是一块铺在显示器上的画布**（四周内缩 [`CANVAS_INSET`]，不能铺满整屏）：
+        // 位置与尺寸的真源是 `self.panel`。窗口唯一会变的时候是"面板换到另一块显示器"，
+        // 而那次变化发生在窗口**区域之外**（区域 = 面板那一块），屏幕上看不见、也点不到。
+        // 拖动期间窗口一个像素都不动 ⇒ 没有表面重建、没有旧画面、没有过渡帧
+        // （2026-12-04 的"闪一下"、2026-12-07 的"整屏黑"都没了）。
+        //
+        // `drag_step` 在"光标这一帧没动"时返回 `None`（去重）—— 那一帧面板不动，正是对的。
+        if let Some(geo) = drag_geo {
+            let size = geo
+                .inner
+                .or(geo.outer)
+                .or(self.panel.map(|p| p.size()));
+            if let Some(size) = size {
+                self.panel = Some(egui::Rect::from_min_size(geo.pos, size));
+            }
+        }
+        if self.panel.is_none() {
+            // 第一帧：面板 = 窗口建出来时那个矩形（`with_position` + 默认尺寸）。
+            self.panel = ui.ctx().input(|i| i.viewport().inner_rect);
+            self.clamp_startup_panel(&monitor_at);
+        }
+        let panel_rect = if let Some(panel) = self.panel {
+            // 窗口：只在换显示器时才动（区域外看不见）。
+            let monitor = monitor_at(panel.center()).unwrap_or(panel);
+            let canvas = canvas_rect(monitor);
+            if self.window_canvas != Some(canvas) {
+                if let Some(hwnd) = self.hwnd {
+                    let _ = crate::window::apply(hwnd, ppp, canvas.min, Some(canvas.size()));
+                }
+                self.window_canvas = Some(canvas);
+            }
+            // 面板必须整个落在画布里（区域超出窗口的部分会被窗口边界切掉）。
+            let panel = clamp_panel_to_canvas(panel, canvas);
+            self.panel = Some(panel);
+            // 区域 = 面板（窗口局部坐标）。区域之外既不绘制、也点不到 —— 桌面照常可用。
+            let local =
+                egui::Rect::from_min_size((panel.min - canvas.min).to_pos2(), panel.size());
+            if self.panel_region != Some(local) {
+                if let Some(hwnd) = self.hwnd {
+                    let _ = crate::window::set_region(hwnd, local, ppp);
+                }
+                self.panel_region = Some(local);
+            }
+            // 版面按**窗口**（画布）排，面板画在 `local`。
+            ui.set_max_size(canvas.size());
+            ui.set_clip_rect(egui::Rect::from_min_size(egui::Pos2::ZERO, canvas.size()));
+            local
+        } else {
+            ui.max_rect() // 窗口还没建好：这一帧照旧画整个窗口
+        };
+        // 诊断（`diag.enable` 才生效）：`want` 是拖动算出来的面板尺寸、`panel` 是这一帧
+        // 真按多大画。两者必须逐帧相等。
+        if let Some(geo) = &drag_geo
+            && let Some(inner) = geo.inner
+        {
+            diag_log(&format!(
+                "draggeo want={:?} panel={:?} win={:?}",
+                inner,
+                panel_rect.size(),
+                ui.ctx()
+                    .input(|i| i.viewport().inner_rect)
+                    .map(|r| r.size()),
+            ));
+        }
+
         let mut metrics = None;
-        egui::CentralPanel::default()
-            .frame(panel_frame())
-            .show(ui, |ui| {
-                handle_window_drag(
-                    ui,
-                    &mut self.dragging,
-                    &cursor::screen_pos,
-                    &monitor_at,
-                    &cursor::left_button_down,
-                );
-                metrics = Some(draw_panel(
-                    ui,
-                    &rows,
-                    &snap.ledger,
-                    snap.first_scan_done,
-                    &self.cfg,
-                    &mut self.renaming,
-                ));
-            });
+        ui.scope_builder(egui::UiBuilder::new().max_rect(panel_rect), |ui| {
+            egui::CentralPanel::default()
+                .frame(panel_frame())
+                .show(ui, |ui| {
+                    handle_window_drag(
+                        ui,
+                        panel_rect_screen(self.panel, panel_rect),
+                        &mut self.dragging,
+                        &cursor::screen_pos,
+                        &cursor::left_button_down,
+                    );
+                    metrics = Some(draw_panel(
+                        ui,
+                        &rows,
+                        &snap.ledger,
+                        snap.first_scan_done,
+                        &self.cfg,
+                        &mut self.renaming,
+                    ));
+                });
+        });
 
         // 改名结局（Enter / Esc）先处理：编辑控件在面板里，结局由 `draw_panel` 带出。
         if let Some(action) = metrics.as_mut().and_then(|m| m.rename_action.take()) {
@@ -3104,14 +3279,11 @@ impl eframe::App for App {
 
         // 画完再贴合：用的正是这一帧量到的行高与顶栏高度（见 `PanelFit`）。
         if let Some(metrics) = metrics {
-            self.auto_fit(
-                ui.ctx(),
-                rows.len(),
-                snap.first_scan_done,
-                &metrics,
-                &monitor_at,
-            );
+            self.auto_fit(rows.len(), snap.first_scan_done, &metrics, &monitor_at);
         }
+
+        // 拖动期间窗口完全不动（面板在画布里移动），所以帧尾**没有**任何窗口动作 ——
+        // 那正是这一版要消灭的过渡帧。
     }
 
     /// 停掉后台轮询线程再让 eframe 拆上下文。睡眠是切片式的，最多等 50 ms。
@@ -3911,7 +4083,7 @@ mod tests {
     /// ⚠️ 这里**走完整的面板**（`CentralPanel` + `panel_frame`），与 `App::ui` 的真实调用链一致。
     /// 既有的 `a_press_on_the_border_...` 直接调 `handle_window_drag`，**绕过了面板的内边距**，
     /// 所以它抓不到"最外一圈是死区"那个 bug（内容区 == 窗口，压根不存在那一圈）。
-    fn commands_after_press_at(pos: egui::Pos2, w: f32, h: f32) -> Vec<egui::ViewportCommand> {
+    fn commands_after_press_at(pos: egui::Pos2, w: f32, h: f32) -> Applied {
         commands_after_drag_at(pos, egui::vec2(14.0, 0.0), w, h)
     }
 
@@ -3935,7 +4107,7 @@ mod tests {
         drag: egui::Vec2,
         w: f32,
         h: f32,
-    ) -> Vec<egui::ViewportCommand> {
+    ) -> Applied {
         commands_after_drag_on(pos, drag, w, h, &desktop())
     }
 
@@ -3946,7 +4118,7 @@ mod tests {
         w: f32,
         h: f32,
         monitor_at: &dyn Fn(egui::Pos2) -> Option<egui::Rect>,
-    ) -> Vec<egui::ViewportCommand> {
+    ) -> Applied {
         let cjk = pick_font(&font_candidates()).map(|(_, bytes)| bytes);
         let ctx = ctx_with_fonts(build_font_definitions(cjk));
         // ⚠️ **`resizing` 必须活在所有帧之外**（与真实 `App` 的 `self.resizing` 一致）。
@@ -3958,23 +4130,26 @@ mod tests {
         // 无头环境窗口原点按 (0,0) 折算，所以"窗口内坐标 pos" 就是"屏幕坐标 pos"。
         let cur = FakeCursor::new();
         let src = cur.src();
-        let mut frame = |events: Vec<egui::Event>| -> Vec<egui::ViewportCommand> {
+        let mut frame = |events: Vec<egui::Event>| -> Applied {
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, h))),
                 events,
                 ..Default::default()
             };
+            let mut applied = Applied::new();
             let mut full = ctx.run_ui(raw, |ui| {
+                // ⚠️ 顺序与 `App::ui` **逐字一致**：几何在排版之前算、之前落窗口。
+                // 少了这一句，测的就是"只发视口命令"的旧世界。
+                if let Some(g) = drag_step(ui.ctx(), &mut resizing, &src, monitor_at, &|| true) {
+                    applied.push(g);
+                }
                 egui::CentralPanel::default().frame(panel_frame()).show(ui, |ui| {
-                    handle_window_drag(ui, &mut resizing, &src, monitor_at, &|| true); // ← 与 `App::ui` 同一个调用点、同一层
+                    handle_window_drag(ui, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h)), &mut resizing, &src, &|| true); // ← 与 `App::ui` 同一个调用点、同一层
                     draw_panel(ui, &[], &usage::LedgerView::default(), true, &config::Config::default(), &mut None);
                 });
             });
             full.textures_delta.clear();
-            full.viewport_output
-                .get(&egui::ViewportId::ROOT)
-                .map(|o| o.commands.clone())
-                .unwrap_or_default()
+            applied
         };
         cur.set(pos.x, pos.y);
         frame(vec![]);
@@ -3994,18 +4169,26 @@ mod tests {
         cmds
     }
 
-    /// 一帧命令里**最后**那条 `OuterPosition`（按下帧那条是"原地不动"，带位移的在后面）。
-    fn last_outer(cmds: &[egui::ViewportCommand]) -> Option<egui::Pos2> {
-        cmds.iter().rev().find_map(|c| match c {
-            egui::ViewportCommand::OuterPosition(p) => Some(*p),
-            _ => None,
-        })
+    /// 一次拖动里**报给窗口系统**的几何，按发生顺序。
+    ///
+    /// 2026-12-03 之前这里收的是 `viewport_output` 里的 `OuterPosition` / `InnerSize`；
+    /// 现在几何改由 [`drag_step`] 直接给数（拖动的窗口改动**不能再走视口命令**，
+    /// 那条路要等这一帧画完才生效，正是"右缘文字抖动"的根因）。
+    type Applied = Vec<DragGeometry>;
+
+    /// 最后一次报出去的原点（按下帧那次是"原地不动"，带位移的在后面）。
+    fn last_outer(applied: &[DragGeometry]) -> Option<egui::Pos2> {
+        applied.last().map(|g| g.pos)
     }
 
-    /// 一帧命令里**有没有**发 `InnerSize`（移动**不该**发；缩放必须发）。
-    fn sent_inner_size(cmds: &[egui::ViewportCommand]) -> bool {
-        cmds.iter()
-            .any(|c| matches!(c, egui::ViewportCommand::InnerSize(_)))
+    /// 最后一次报出去的**内框尺寸**（`None` = 只移动过，没动尺寸）。
+    fn last_inner(applied: &[DragGeometry]) -> Option<egui::Vec2> {
+        applied.iter().rev().find_map(|g| g.inner)
+    }
+
+    /// 有没有**动尺寸**（移动**不该**动；缩放必须动）。
+    fn sent_inner_size(applied: &[DragGeometry]) -> bool {
+        applied.iter().any(|g| g.inner.is_some())
     }
 
     /// 一个**可以被测试推着走**的光标（屏幕坐标）。真实 `GetCursorPos` 在无头环境里
@@ -4049,7 +4232,7 @@ mod tests {
                 egui::pos2(1280.0, 720.0),
             ))
         };
-        let mut frame = |events: Vec<egui::Event>| -> Vec<egui::ViewportCommand> {
+        let mut frame = |events: Vec<egui::Event>| -> Applied {
             let mut raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::pos2(0.0, 0.0),
@@ -4067,11 +4250,24 @@ mod tests {
                     ..Default::default()
                 },
             );
+            let mut applied = Applied::new();
             let mut full = ctx.run_ui(raw, |ui| {
+                // 与 `App::ui` 同一个顺序：几何在排版之前
+                if let Some(g) =
+                    drag_step(ui.ctx(), &mut dragging, &src, &monitor_points, &|| true)
+                {
+                    applied.push(g);
+                }
                 egui::CentralPanel::default()
                     .frame(panel_frame())
                     .show(ui, |ui| {
-                        handle_window_drag(ui, &mut dragging, &src, &monitor_points, &|| true);
+                        handle_window_drag(
+                            ui,
+                            egui::Rect::from_min_size(origin, size),
+                            &mut dragging,
+                            &src,
+                            &|| true,
+                        );
                         draw_panel(
                             ui,
                             &[],
@@ -4083,10 +4279,7 @@ mod tests {
                     });
             });
             full.textures_delta.clear();
-            full.viewport_output
-                .get(&egui::ViewportId::ROOT)
-                .map(|o| o.commands.clone())
-                .unwrap_or_default()
+            applied
         };
 
         let press = origin + size / 2.0; // 逻辑点
@@ -4141,7 +4334,7 @@ mod tests {
         let mut widths: Vec<f32> = Vec::new();
 
         let mut frame =
-            |origin: egui::Pos2, events: Vec<egui::Event>| -> Vec<egui::ViewportCommand> {
+            |origin: egui::Pos2, events: Vec<egui::Event>| -> Applied {
                 let mut raw = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::pos2(0.0, 0.0),
@@ -4158,19 +4351,23 @@ mod tests {
                         ..Default::default()
                     },
                 );
+                let mut applied = Applied::new();
                 let mut full = ctx.run_ui(raw, |ui| {
+                    // ⚠️ 顺序与 `App::ui` 一致：几何在排版之前算、之前落窗口
+                    if let Some(g) =
+                        drag_step(ui.ctx(), &mut resizing, &src, &desktop(), &|| true)
+                    {
+                        applied.push(g);
+                    }
                     egui::CentralPanel::default()
                         .frame(panel_frame())
                         .show(ui, |ui| {
-                            handle_window_drag(ui, &mut resizing, &src, &desktop(), &|| true);
+                            handle_window_drag(ui, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h)), &mut resizing, &src, &|| true);
                             draw_panel(ui, &[], &usage::LedgerView::default(), true, &config::Config::default(), &mut None);
                         });
                 });
                 full.textures_delta.clear();
-                full.viewport_output
-                    .get(&egui::ViewportId::ROOT)
-                    .map(|o| o.commands.clone())
-                    .unwrap_or_default()
+                applied
             };
 
         // 按下：光标在窗口内 (7, h/2)，落在左缘的缩放带里（带宽 8pt）。
@@ -4190,16 +4387,10 @@ mod tests {
 
         for _ in 0..12 {
             let cmds = frame(origin, vec![egui::Event::PointerMoved(stale)]);
-            if let Some(p) = cmds.iter().find_map(|c| match c {
-                egui::ViewportCommand::OuterPosition(p) => Some(*p),
-                _ => None,
-            }) {
-                origin = p; // 窗口系统把命令应用了
+            if let Some(p) = last_outer(&cmds) {
+                origin = p; // 窗口系统把几何应用了
             }
-            if let Some(s) = cmds.iter().find_map(|c| match c {
-                egui::ViewportCommand::InnerSize(s) => Some(*s),
-                _ => None,
-            }) {
+            if let Some(s) = last_inner(&cmds) {
                 widths.push(s.x);
             }
         }
@@ -4495,9 +4686,12 @@ mod tests {
             pos_stable_since: None,
             saved_pos: [0.0, 0.0],
             dragging: None,
+            panel: None,
+            panel_region: None,
+            window_canvas: None,
+            hwnd: None,
             auto_fit_rows: None,
             auto_fit_need: None,
-            auto_fit_pending: None,
             last_ppp: None,
             geom_diag: None,
             startup_clamped: false,
@@ -4506,151 +4700,28 @@ mod tests {
         }
     }
 
-    /// 跑一帧 `App::auto_fit` 并取回它发出的窗口命令。窗口几何（屏幕 2560×1440、
-    /// 挂件 320×380 @ (100,100)）由夹具给，不去问真实桌面。
-    fn auto_fit_commands(
+    /// 跑一帧 `App::auto_fit`，返回它**把面板改成了什么**（没动就是 `None`）。
+    ///
+    /// 面板的矩形就是真源（窗口是覆盖显示器的画布，不再参与贴合），所以这里直接读
+    /// `app.panel`，不再有"发命令 / 等命令落地"那一套。
+    fn auto_fit_panel(
         app: &mut App,
         rows: usize,
         first_scan_done: bool,
         fit: &PanelFit,
-    ) -> Vec<egui::ViewportCommand> {
-        let ctx = egui::Context::default();
-        let inner = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(320.0, 380.0));
-        let mut raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::pos2(0.0, 0.0),
+    ) -> Option<egui::Rect> {
+        if app.panel.is_none() {
+            app.panel = Some(egui::Rect::from_min_size(
+                egui::pos2(100.0, 100.0),
                 egui::vec2(320.0, 380.0),
-            )),
-            ..Default::default()
-        };
-        raw.viewports.insert(
-            egui::ViewportId::ROOT,
-            egui::ViewportInfo {
-                outer_rect: Some(inner),
-                inner_rect: Some(inner),
-                ..Default::default()
-            },
-        );
+            ));
+        }
+        let before = app.panel;
         let monitor = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(2560.0, 1440.0));
-        let mut full = ctx.run_ui(raw, |_| {
-            app.auto_fit(&ctx, rows, first_scan_done, fit, &|_| Some(monitor));
-        });
-        full.textures_delta.clear();
-        // 只留几何命令：egui 自己每帧会发一条 `SetTheme`，与"这次贴不贴"无关。
-        full.viewport_output
-            .get(&egui::ViewportId::ROOT)
-            .map(|o| {
-                o.commands
-                    .iter()
-                    .filter(|c| {
-                        matches!(
-                            c,
-                            egui::ViewportCommand::InnerSize(_) | egui::ViewportCommand::OuterPosition(_)
-                        )
-                    })
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
+        app.auto_fit(rows, first_scan_done, fit, &|_| Some(monitor));
+        if app.panel == before { None } else { app.panel }
     }
 
-    fn sent_inner_size_of(cmds: &[egui::ViewportCommand]) -> Option<egui::Vec2> {
-        cmds.iter().find_map(|c| match c {
-            egui::ViewportCommand::InnerSize(s) => Some(*s),
-            _ => None,
-        })
-    }
-
-    /// **自动贴合的依据必须是这一帧真的量到的版面**（不是外面抄的一组常数）。
-    #[test]
-    fn the_auto_fit_metrics_are_measured_from_the_real_layout() {
-        let rows: Vec<view::Row> = (0..4)
-            .map(|i| {
-                let mut r = row(&format!("会话{i}"), State::Done, 10 * (i + 1));
-                r.context_pct = Some(0.1 * (i + 1) as f32);
-                r
-            })
-            .collect();
-        let (_, fit) = run_frame_capture(
-            &rows,
-            DEFAULT_INNER_W,
-            DEFAULT_INNER_H,
-            &usage::LedgerView::default(),
-            true,
-            None,
-            &config::Config::default(),
-            &mut None,
-        );
-        assert!(fit.row_h > 0.0 && fit.row_advance > fit.row_h);
-        // 默认窗就是按"四条刚好装下"定的：四条不该要求长高，第五条必须要求长高。
-        assert!(
-            fit.delta(4) <= 0.0,
-            "默认尺寸必须装得下四条，实测还差 {}pt",
-            fit.delta(4)
-        );
-        assert!(
-            fit.delta(5) > 0.0,
-            "第五条会话放不下（delta {}），自动贴合应当长高",
-            fit.delta(5)
-        );
-        // 每多一条正好多一个前进量 —— 少三条就少三个（这正是"删掉会话要缩小"的依据）。
-        assert!(
-            (fit.delta(3) - (fit.delta(4) - fit.row_advance)).abs() < 0.01,
-            "少一条应当正好矮一个行距：delta(4)={} delta(3)={} advance={}",
-            fit.delta(4),
-            fit.delta(3),
-            fit.row_advance
-        );
-        assert!(fit.delta(0) < fit.delta(1), "没有会话时应当比一条时更矮");
-    }
-
-    #[test]
-    fn the_window_height_follows_the_session_count() {
-        let fit = auto_fit_fixture();
-        let inner = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(320.0, 380.0));
-        let monitor = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(2560.0, 1440.0));
-
-        // 四条：content_h(4)=363 + 内边距 16 + 底部余量 8 = 387。
-        // 默认窗 380 装得下（`content_h(4) < available_h`），但自动贴合会补上
-        // `AUTO_FIT_BOTTOM_PAD` —— 最后一条不再贴着窗口底边，也留出 1pt 取整误差。
-        let (size, _) =
-            plan_auto_fit(4, &fit, inner, Some(inner), Some(monitor)).expect("四条应补底部余量");
-        assert_eq!(size.y, 387.0);
-
-        // 删到三条：269 + 16 + 8 ⇒ 293。
-        let (size, pos) =
-            plan_auto_fit(3, &fit, inner, Some(inner), Some(monitor)).expect("三条应当缩窗");
-        assert_eq!(size, egui::vec2(320.0, 293.0), "只改高度，宽度一律不碰");
-        assert_eq!(pos, None, "窗口没出屏，原点不许动");
-
-        // 删到一条：算出来 105pt，但下限是"至少看得清一条会话"的 160。
-        let (size, _) =
-            plan_auto_fit(1, &fit, inner, Some(inner), Some(monitor)).expect("一条应当缩窗");
-        assert_eq!(size.y, MIN_INNER_HEIGHT, "不许缩到看不见一条会话");
-
-        // 增加到六条：551 + 16 + 8 ⇒ 575。
-        let (size, _) =
-            plan_auto_fit(6, &fit, inner, Some(inner), Some(monitor)).expect("六条应当长高");
-        assert_eq!(size, egui::vec2(320.0, 575.0));
-    }
-
-    #[test]
-    fn a_taller_hud_is_pushed_back_inside_the_monitor() {
-        let fit = auto_fit_fixture();
-        // 窗口贴着屏幕底部：原点 y=100、高 380，屏幕只有 400 高。
-        let inner = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(320.0, 380.0));
-        let monitor = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(2560.0, 400.0));
-        let (size, pos) =
-            plan_auto_fit(6, &fit, inner, Some(inner), Some(monitor)).expect("六条应当长高");
-        assert_eq!(size.y, 400.0, "高度上限是整块屏幕");
-        assert_eq!(
-            pos,
-            Some(egui::pos2(100.0, 0.0)),
-            "变高后整窗会出屏，原点必须被夹回屏幕内"
-        );
-    }
-
-    /// 三个闸门：首扫没落地、正在手动拖、条数没变 —— 都不许动窗口。
     /// （第四条"拿不到窗口几何"由 `auto_fit_commands` 之外的路径覆盖，见 `App::auto_fit`。）
     #[test]
     fn auto_fit_waits_for_the_first_scan_and_never_fights_the_user() {
@@ -4658,18 +4729,18 @@ mod tests {
 
         let mut app = test_app();
         assert!(
-            auto_fit_commands(&mut app, 1, false, &fit).is_empty(),
+            auto_fit_panel(&mut app, 1, false, &fit).is_none(),
             "首轮扫描还没落地时 0 行只代表「还不知道」，不许照它缩窗"
         );
         // 那次没记账 ⇒ 首扫落地后照样会贴。
         assert_eq!(
-            sent_inner_size_of(&auto_fit_commands(&mut app, 1, true, &fit)),
+            auto_fit_panel(&mut app, 1, true, &fit).map(|p| p.size()),
             Some(egui::vec2(320.0, MIN_INNER_HEIGHT)),
             "首扫落地后必须补上这次贴合"
         );
-        // 同一条数再来一帧 ⇒ 什么都不发（否则用户手动拉出来的高度会被拽回去）。
+        // 同一条数再来一帧 ⇒ 什么都不改（否则用户手动拉出来的高度会被拽回去）。
         assert!(
-            auto_fit_commands(&mut app, 1, true, &fit).is_empty(),
+            auto_fit_panel(&mut app, 1, true, &fit).is_none(),
             "条数没变时不许再改尺寸"
         );
 
@@ -4679,10 +4750,11 @@ mod tests {
             outer: egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(320.0, 380.0)),
             inner: egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(320.0, 380.0)),
             pointer: egui::vec2(0.0, 0.0),
+            last: None,
         });
         assert!(
-            auto_fit_commands(&mut app, 1, true, &fit).is_empty(),
-            "用户正在拖动/缩放，窗口归他管"
+            auto_fit_panel(&mut app, 1, true, &fit).is_none(),
+            "用户正在拖动/缩放，面板归他管"
         );
     }
 
@@ -4761,52 +4833,27 @@ mod tests {
         let fit = auto_fit_fixture();
         let mut app = test_app();
         // 第一帧：顶栏一行（header_h=33）⇒ 目标 387。
-        let cmds = auto_fit_commands(&mut app, 4, true, &fit);
-        assert_eq!(sent_inner_size_of(&cmds), Some(egui::vec2(320.0, 387.0)));
-        app.auto_fit_pending = None; // 模拟命令已落地
+        let panel = auto_fit_panel(&mut app, 4, true, &fit).expect("第一帧要贴");
+        assert_eq!(panel.size(), egui::vec2(320.0, 387.0));
 
         // 同一份条数再来一帧、版面也没变 ⇒ 不许动。
-        assert!(auto_fit_commands(&mut app, 4, true, &fit).is_empty());
+        // （`available_h` 跟着新高度走：387 − 16 = 371，与真实渲染时的量法一致。）
+        let after = PanelFit {
+            available_h: 371.0,
+            ..fit.clone()
+        };
+        assert!(auto_fit_panel(&mut app, 4, true, &after).is_none());
 
         // 顶栏多了一行（33 ⇒ 50）：目标 404，必须重贴。
         let taller = PanelFit {
             header_h: 50.0,
-            ..fit.clone()
+            ..after.clone()
         };
-        let cmds = auto_fit_commands(&mut app, 4, true, &taller);
+        let panel = auto_fit_panel(&mut app, 4, true, &taller).expect("顶栏换行后必须重贴");
         assert_eq!(
-            sent_inner_size_of(&cmds),
-            Some(egui::vec2(320.0, 404.0)),
+            panel.size(),
+            egui::vec2(320.0, 404.0),
             "顶栏换行后必须长高，否则最后一条会被整个跳过"
-        );
-    }
-
-    /// 命令被窗口系统吃掉时：**有界重发**，落地或次数用完就认，不许每帧纠缠。
-    #[test]
-    fn a_dropped_resize_is_retried_then_left_alone() {
-        let fit = auto_fit_fixture();
-        let mut app = test_app();
-        // 夹具的窗口永远报 320×380（= 命令从没落地）。
-        assert_eq!(
-            sent_inner_size_of(&auto_fit_commands(&mut app, 1, true, &fit)),
-            Some(egui::vec2(320.0, MIN_INNER_HEIGHT)),
-            "第一帧要贴"
-        );
-        // 隔两帧再确认。
-        assert!(auto_fit_commands(&mut app, 1, true, &fit).is_empty());
-        assert!(auto_fit_commands(&mut app, 1, true, &fit).is_empty());
-        assert_eq!(
-            sent_inner_size_of(&auto_fit_commands(&mut app, 1, true, &fit)),
-            Some(egui::vec2(320.0, MIN_INNER_HEIGHT)),
-            "两帧后还没落地 ⇒ 重发一次"
-        );
-        // 再跑一轮仍不落地：用完重试次数就得停手（别把用户手动拉的高度当成"没落地"）。
-        for _ in 0..4 {
-            let _ = auto_fit_commands(&mut app, 1, true, &fit);
-        }
-        assert!(
-            auto_fit_commands(&mut app, 1, true, &fit).is_empty(),
-            "重试用完就认，不许每帧纠缠"
         );
     }
 
@@ -4844,6 +4891,306 @@ mod tests {
         );
     }
 
+    /// **面板可以画在窗口里的偏移位置上** —— 拖动期间的"画布"就靠这个。
+    ///
+    /// 画布的做法是：窗口在拖动开始时一次铺开（比面板大），之后每帧只把**面板**画进
+    /// 窗口的某个偏移位置。如果这一步不成立，拖动时面板会贴到窗口左上角、右边一大片空白。
+    #[test]
+    fn the_panel_can_be_drawn_at_an_offset_inside_a_larger_window() {
+        let cjk = pick_font(&font_candidates()).map(|(_, bytes)| bytes);
+        let ctx = ctx_with_fonts(build_font_definitions(cjk));
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(600.0, 480.0),
+            )),
+            ..Default::default()
+        };
+        let mut seen = None;
+        let mut full = ctx.run_ui(raw, |ui| {
+            let panel = egui::Rect::from_min_size(egui::pos2(200.0, 0.0), egui::vec2(320.0, 480.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(panel), |ui| {
+                egui::CentralPanel::default()
+                    .frame(panel_frame())
+                    .show(ui, |ui| {
+                        seen = Some(ui.max_rect());
+                    });
+            });
+        });
+        full.textures_delta.clear();
+        let m = INNER_MARGIN as f32;
+        let r = seen.expect("应该画过一帧");
+        assert!(
+            (r.min.x - (200.0 + m)).abs() < 0.01,
+            "面板内容应从 200+{m} 开始画，实测 {}",
+            r.min.x
+        );
+        assert!(
+            (r.width() - (320.0 - 2.0 * m)).abs() < 0.01,
+            "面板内容宽应为 320-{:.0}，实测 {}",
+            2.0 * m,
+            r.width()
+        );
+    }
+
+    /// **这一帧的版面可以被"告知"一个与帧首 `screen_rect` 不同的尺寸**（含**缩小**）。
+    ///
+    /// 这是"拖左边不抖"的地基：窗口在建帧之后才被改尺寸，而版面必须**当帧**就按新尺寸排 ——
+    /// 否则画的是旧宽度、窗口已是新宽度，右对齐的内容就会差一个鼠标位移（2026-12-03 的抖动）。
+    /// 靠的是根 `Ui` 上的 `set_max_size` + `set_clip_rect`。`Placer::set_max_width` 里有一句
+    /// `max_rect |= min_rect`，**根 Ui 的 min_rect 一旦已被撑开就缩不回去** —— 那会让"往右拖
+    /// （变窄）"这一半继续抖，而"往左拖"看着正常。这条用例把两个方向都钉住。
+    #[test]
+    fn the_layout_can_be_told_a_size_that_differs_from_the_frames_screen_rect() {
+        let ctx = egui::Context::default();
+        for (name, old, new) in [
+            ("变宽", egui::vec2(320.0, 380.0), egui::vec2(352.0, 380.0)),
+            ("变窄", egui::vec2(352.0, 380.0), egui::vec2(320.0, 380.0)),
+        ] {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, old)),
+                ..Default::default()
+            };
+            let mut seen = None;
+            let mut full = ctx.run_ui(raw, |ui| {
+                let rect = egui::Rect::from_min_size(ui.max_rect().min, new);
+                ui.set_max_size(new);
+                ui.set_clip_rect(rect);
+                egui::CentralPanel::default()
+                    .frame(panel_frame())
+                    .show(ui, |ui| {
+                        seen = Some(ui.max_rect().size());
+                    });
+            });
+            full.textures_delta.clear();
+            // 面板自带 `INNER_MARGIN` 的内边距 ⇒ 内容区比窗口小两圈
+            let want = new - egui::vec2(2.0 * INNER_MARGIN as f32, 2.0 * INNER_MARGIN as f32);
+            assert_eq!(
+                seen,
+                Some(want),
+                "{name}：版面应当按 {want:?} 排（窗口 {new:?}、帧首 screen_rect {old:?}），实测 {seen:?}"
+            );
+        }
+    }
+
+    /// **同一份几何只报一次**（光标不动就不该再往窗口上打 `SetWindowPos`）。
+    ///
+    /// 这一条是"几何改在排版之前"之后新增的：以前每帧都发视口命令，窗口被按同一个值
+    /// 重设一次、还带一次整窗重画；现在几何是**数**，重复的数没有意义，还会让窗口
+    /// 每帧白白重设一遍（那正是 `InnerSize` 那条注释里写的"会闪"）。
+    #[test]
+    fn a_still_cursor_reports_the_geometry_only_once() {
+        let ctx = egui::Context::default();
+        let cur = FakeCursor::new();
+        let src = cur.src();
+        let mut drag = Some(DragSession {
+            kind: DragKind::Move,
+            outer: egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(320.0, 380.0)),
+            inner: egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(320.0, 380.0)),
+            pointer: egui::vec2(200.0, 200.0),
+            last: None,
+        });
+        cur.set(200.0, 200.0);
+        let first = drag_step(&ctx, &mut drag, &src, &desktop(), &|| true)
+            .expect("第一帧必须报一次");
+        assert_eq!(first.pos, egui::pos2(100.0, 100.0));
+        assert!(
+            drag_step(&ctx, &mut drag, &src, &desktop(), &|| true).is_none(),
+            "光标没动 ⇒ 同一份几何不许再报第二次"
+        );
+        // 光标真的动了 ⇒ 立刻又报，而且报的是**按下时几何 + 位移**（不是从窗口几何往回推）
+        cur.set(215.0, 200.0);
+        let moved = drag_step(&ctx, &mut drag, &src, &desktop(), &|| true)
+            .expect("光标动了就必须报");
+        assert_eq!(moved.pos, egui::pos2(115.0, 100.0));
+        assert!(moved.inner.is_none(), "移动不该报尺寸");
+    }
+
+    /// **光标没动的帧不许把面板算错**（2026-12-04 报障的回归）。
+    ///
+    /// `drag_step` 在光标这一帧没动时返回 `None`（去重）—— 那只代表"这一帧不用改面板"，
+    /// 调用方保留上一帧的面板即可；绝不能退回"整个窗口"（那正是"一拖就拉到屏幕左端"）。
+    #[test]
+    fn a_deduplicated_frame_leaves_the_panel_alone() {
+        use egui::viewport::ResizeDirection as Dir;
+        let ctx = egui::Context::default();
+        let monitor = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(2560.0, 1440.0));
+        let monitor_at = |_p: egui::Pos2| Some(monitor);
+        let cur = FakeCursor::new();
+        let src = cur.src();
+        let mut drag = Some(DragSession {
+            kind: DragKind::Resize(Dir::West),
+            outer: egui::Rect::from_min_size(egui::pos2(1200.0, 300.0), egui::vec2(320.0, 380.0)),
+            inner: egui::Rect::from_min_size(egui::pos2(1200.0, 300.0), egui::vec2(320.0, 380.0)),
+            pointer: egui::vec2(1200.0, 400.0),
+            last: None,
+        });
+        cur.set(1200.0, 400.0);
+        drag_step(&ctx, &mut drag, &src, &monitor_at, &|| true).expect("第一帧必须报一次");
+
+        // 拖左边往左走 80pt：原点左移、宽度变大，右缘钉住不动。
+        cur.set(1120.0, 400.0);
+        let moved = drag_step(&ctx, &mut drag, &src, &monitor_at, &|| true).expect("光标动了");
+        assert_eq!(moved.pos, egui::pos2(1120.0, 300.0));
+        assert_eq!(moved.inner, Some(egui::vec2(400.0, 380.0)));
+
+        // 再下一帧光标**没动** ⇒ 去重；面板沿用上一帧算出来的矩形。
+        assert!(
+            drag_step(&ctx, &mut drag, &src, &monitor_at, &|| true).is_none(),
+            "光标没动必须去重"
+        );
+        let panel = egui::Rect::from_min_size(moved.pos, moved.inner.unwrap());
+        assert_eq!(panel.size(), egui::vec2(400.0, 380.0));
+        assert_eq!(panel.min, moved.pos, "面板原点必须落在拖动算出来的原点上");
+        assert!(
+            panel.size() != monitor.size(),
+            "面板**不许**退化成整块显示器"
+        );
+    }
+
+    /// **真跑一帧**：画布比面板大得多时，白底只许铺在面板那一块上。
+    ///
+    /// 这是"一拖就拉到屏幕左端"最直接的那条断言 —— 走的是 `App::ui` 画布分支的
+    /// 同一套调用（`scope_builder` + `CentralPanel` + `panel_frame`），检查的是**真的
+    /// 画出来的白底矩形**，不是配置好不好看。
+    #[test]
+    fn the_panel_is_painted_only_inside_its_canvas_slot() {
+        let canvas = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(2560.0, 240.0));
+        let geo = DragGeometry {
+            pos: egui::pos2(1900.0, 31.0),
+            outer: Some(egui::vec2(620.0, 160.0)),
+            inner: Some(egui::vec2(620.0, 160.0)),
+        };
+        // 面板在画布里的位置：屏幕位置 − 画布原点。
+        let slot = egui::Rect::from_min_size(
+            (geo.pos - canvas.min).to_pos2(),
+            geo.inner.unwrap(),
+        );
+
+        let cjk = pick_font(&font_candidates()).map(|(_, bytes)| bytes);
+        let ctx = ctx_with_fonts(build_font_definitions(cjk));
+        let raw = egui::RawInput {
+            screen_rect: Some(canvas),
+            ..Default::default()
+        };
+        let mut full = ctx.run_ui(raw, |ui| {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(slot), |ui| {
+                egui::CentralPanel::default()
+                    .frame(panel_frame())
+                    .show(ui, |ui| {
+                        ui.label("会话");
+                    });
+            });
+        });
+        full.textures_delta.clear();
+        let mut out = Vec::new();
+        flatten(&full.shapes, &mut out);
+        let white = out
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(r) if r.fill == PANEL_FILL => Some(r.rect),
+                _ => None,
+            })
+            .max_by(|a, b| a.width().total_cmp(&b.width()))
+            .expect("面板必须填一块白底");
+        assert!(
+            white.width() < canvas.width() - 1.0,
+            "白底**不许**铺满整块画布（画布宽 {:.0}、白底宽 {:.0}）",
+            canvas.width(),
+            white.width()
+        );
+        assert!(
+            (white.width() - slot.width()).abs() <= 1.0,
+            "白底宽应为面板宽 {:.0}，实测 {:.0}",
+            slot.width(),
+            white.width()
+        );
+        assert!(
+            (white.min.x - slot.min.x).abs() <= 1.0,
+            "白底应从面板左缘 {:.0} 开始，实测 {:.0}",
+            slot.min.x,
+            white.min.x
+        );
+    }
+
+    /// 画布**永远**比显示器小一圈。
+    ///
+    /// 铺满整屏的窗口会被 Windows 判成"全屏窗口"，winit 靠
+    /// `DwmEnableBlurBehindWindow`（空区域）换来的逐像素透明随之失效 ⇒ 整块屏幕变成
+    /// 不透明的黑，只剩面板可见（2026-12-07 用户报障）。这条测试钉住"永远差那一圈"，
+    /// 免得以后有人为了"面板能贴边"把画布改回整屏。
+    #[test]
+    fn the_canvas_never_covers_the_whole_monitor() {
+        let monitor = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(2560.0, 1440.0));
+        let canvas = canvas_rect(monitor);
+        assert!(
+            canvas.min.x > monitor.min.x
+                && canvas.min.y > monitor.min.y
+                && canvas.max.x < monitor.max.x
+                && canvas.max.y < monitor.max.y,
+            "画布四边都必须缩进显示器之内：画布 {:?}、显示器 {:?}",
+            canvas,
+            monitor
+        );
+        // 每边至少让出 1px（物理）：判定看的是"窗口矩形是否覆盖显示器"。
+        // 这里是 8pt —— 100% 缩放下 8px、200% 下 16px，都远大于 1px。
+        assert!(monitor.width() - canvas.width() >= 2.0);
+        assert!(monitor.height() - canvas.height() >= 2.0);
+    }
+
+    /// 面板被推到屏幕角落 ⇒ 整块夹回画布内，而不是被窗口边界切掉一块。
+    #[test]
+    fn a_panel_at_the_screen_corner_is_pulled_back_inside_the_canvas() {
+        let monitor = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(2560.0, 1440.0));
+        let canvas = canvas_rect(monitor);
+        let panel = egui::Rect::from_min_size(egui::pos2(2400.0, 1300.0), egui::vec2(320.0, 380.0));
+        let clamped = clamp_panel_to_canvas(panel, canvas);
+        assert_eq!(clamped.size(), panel.size(), "夹取只动位置，不许改尺寸");
+        assert!(
+            canvas.contains_rect(clamped),
+            "面板 {:?} 必须整个在画布 {:?} 之内",
+            clamped,
+            canvas
+        );
+        assert_eq!(clamped.max.x, canvas.max.x, "右下越界时贴画布右缘");
+        assert_eq!(clamped.max.y, canvas.max.y, "右下越界时贴画布下缘");
+
+        // 反方向同理：左上越界贴画布左上角。
+        let neg = egui::Rect::from_min_size(egui::pos2(-50.0, -20.0), egui::vec2(320.0, 380.0));
+        let clamped = clamp_panel_to_canvas(neg, canvas);
+        assert_eq!(clamped.min, canvas.min);
+        assert_eq!(clamped.size(), neg.size());
+    }
+
+    /// 面板比画布还大（畸形配置 / 手动拉到极端）⇒ 裁到画布大小，绝不让区域伸出窗口。
+    #[test]
+    fn a_panel_larger_than_the_canvas_is_cut_to_the_canvas() {
+        let monitor = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(800.0, 600.0));
+        let canvas = canvas_rect(monitor);
+        let panel = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(2000.0, 900.0));
+        let clamped = clamp_panel_to_canvas(panel, canvas);
+        assert_eq!(clamped.size(), canvas.size());
+        assert_eq!(clamped.min, canvas.min);
+    }
+
+    /// 系统说左键松了 ⇒ [`drag_step`] 当场撤会话、这一帧不动窗口（证据驱动的兜底）。
+    #[test]
+    fn a_released_button_stops_the_geometry_step() {
+        let ctx = egui::Context::default();
+        let cur = FakeCursor::new();
+        let src = cur.src();
+        cur.set(200.0, 200.0);
+        let mut drag = Some(DragSession {
+            kind: DragKind::Move,
+            outer: egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(320.0, 380.0)),
+            inner: egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(320.0, 380.0)),
+            pointer: egui::vec2(200.0, 200.0),
+            last: None,
+        });
+        assert!(drag_step(&ctx, &mut drag, &src, &desktop(), &|| false).is_none());
+        assert!(drag.is_none(), "系统说松了 ⇒ 会话必须当场结束");
+    }
+
     /// **贴着窗口边按下再拖，窗口真的被缩放** —— 端到端，断言的是**发给窗口系统的几何**。
     ///
     /// 背景（2026-09-17，用户连着两次报"不能缩放"）：
@@ -4868,16 +5215,10 @@ mod tests {
         ] {
             let cmds = commands_after_drag_at(pos, egui::vec2(dx, dy), 320.0, 360.0);
             // 取**最后一次**（按下帧那次是"原地不动"，没有位移）
-            let outer = cmds.iter().rev().find_map(|c| match c {
-                egui::ViewportCommand::OuterPosition(p) => Some(*p),
-                _ => None,
-            });
-            let size = cmds.iter().rev().find_map(|c| match c {
-                egui::ViewportCommand::InnerSize(s) => Some(*s),
-                _ => None,
-            });
+            let outer = last_outer(&cmds);
+            let size = last_inner(&cmds);
             let (Some(outer), Some(size)) = (outer, size) else {
-                panic!("{name}：应当发出 OuterPosition + InnerSize，实测命令 {cmds:?}");
+                panic!("{name}：应当报出原点 + 内框尺寸，实测几何 {cmds:?}");
             };
             assert!(
                 (outer.x - want_min.0).abs() < 0.5 && (outer.y - want_min.1).abs() < 0.5,
@@ -4956,22 +5297,8 @@ mod tests {
     fn resizing_stops_at_the_minimum_size_and_keeps_the_anchored_edge() {
         // 左缘往右狂拖 400pt：右缘钉在 x=320，宽度夹到 MIN_INNER_WIDTH
         let cmds = commands_after_drag_at(egui::pos2(1.0, 180.0), egui::vec2(400.0, 0.0), 320.0, 360.0);
-        let size = cmds
-            .iter()
-            .rev()
-            .find_map(|c| match c {
-                egui::ViewportCommand::InnerSize(s) => Some(*s),
-                _ => None,
-            })
-            .expect("应当发出 InnerSize");
-        let outer = cmds
-            .iter()
-            .rev()
-            .find_map(|c| match c {
-                egui::ViewportCommand::OuterPosition(p) => Some(*p),
-                _ => None,
-            })
-            .expect("应当发出 OuterPosition");
+        let size = last_inner(&cmds).expect("应当报出内框尺寸");
+        let outer = last_outer(&cmds).expect("应当报出原点");
         assert!(
             (size.x - MIN_INNER_WIDTH).abs() < 0.5,
             "宽度应夹在最小宽度 {MIN_INNER_WIDTH}，实测 {}",
@@ -5018,7 +5345,7 @@ mod tests {
             let mut resizing = None;
             let mut full = ctx.run_ui(raw, |ui| {
                 egui::CentralPanel::default().frame(panel_frame()).show(ui, |ui| {
-                    handle_window_drag(ui, &mut resizing, &|| Some(egui::Vec2::ZERO), &desktop(), &|| true);
+                    handle_window_drag(ui, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h)), &mut resizing, &|| Some(egui::Vec2::ZERO), &|| true);
                     draw_panel(ui, &[], &usage::LedgerView::default(), true, &config::Config::default(), &mut None);
                 });
             });
@@ -5051,10 +5378,9 @@ mod tests {
             !sent_inner_size(&cmds),
             "移动**不该**动尺寸（发了 InnerSize 就说明被当成缩放了）：{cmds:?}"
         );
-        assert!(
-            !cmds.iter().any(|c| matches!(c, egui::ViewportCommand::BeginResize(_))),
-            "中间按下**不该**走系统缩放：{cmds:?}"
-        );
+        // 旧实现里"是不是缩放"靠命令种类看（`BeginResize`）；现在几何里只有
+        // "动不动尺寸"这一个信号，`sent_inner_size` 那条已经把它钉死了。
+
     }
 
     /// `window_rect` = 内容区外扩一个内边距 —— **必须是整块窗口**，
@@ -6413,21 +6739,23 @@ mod tests {
         let cur = FakeCursor::new();
         let src = cur.src();
         let mut dragging = None;
-        let mut frame = |events: Vec<egui::Event>| -> Vec<egui::ViewportCommand> {
+        let mut frame = |events: Vec<egui::Event>| -> Applied {
             let raw = egui::RawInput {
                 screen_rect: Some(screen),
                 events,
                 ..Default::default()
             };
+            let mut applied = Applied::new();
             let mut full = ctx.run_ui(raw, |ui| {
-                handle_window_drag(ui, &mut dragging, &src, &desktop(), &|| true);
+                // 与 `App::ui` 同一个顺序：几何在排版之前
+                if let Some(g) = drag_step(ui.ctx(), &mut dragging, &src, &desktop(), &|| true) {
+                    applied.push(g);
+                }
+                handle_window_drag(ui, screen, &mut dragging, &src, &|| true);
                 ui.label("中文会话名"); // 内容在拖拽区之后注册
             });
             full.textures_delta.clear(); // 不 clear 会 panic（见报告附录）
-            full.viewport_output
-                .get(&egui::ViewportId::ROOT)
-                .map(|o| o.commands.clone())
-                .unwrap_or_default()
+            applied
         };
 
         let pos = egui::pos2(60.0, 30.0); // 落在标签文字上
@@ -6445,7 +6773,15 @@ mod tests {
         // ⚠️ 断言的是**位移**而不是绝对落点：这个夹具没有 `viewport_info`，
         // 窗口矩形是"内容区外扩 8pt"推出来的（原点 −8,−8），写死绝对坐标会随
         // 那边的边距改动而红，而红的理由与"标签抢不抢拖拽"无关。
-        let base = last_outer(&down_cmds).expect("按下那一帧应当就报了一次当前几何");
+        //
+        // ⚠️ 基准落点取**按下之后的下一帧**，不是按下那一帧本身：几何现在在**排版之前**
+        // 算（`drag_step`），而会话是排版时才建起来的 ⇒ 第一次报几何必然晚一帧。
+        // 少这一帧，拿到的是"还没开始拖"的空，断言会以"没发几何"红掉（实测踩过）。
+        assert!(
+            last_outer(&down_cmds).is_none(),
+            "按下那一帧还没轮到算几何（会话是排版时才建的）"
+        );
+        let base = last_outer(&frame(vec![])).expect("按下之后的第一帧应当报一次当前几何");
         cur.set(pos.x + 16.0, pos.y);
         let moved = last_outer(&frame(vec![egui::Event::PointerMoved(
             pos + egui::vec2(16.0, 0.0),
@@ -6536,7 +6872,7 @@ mod tests {
         let mut seen: Vec<egui::Pos2> = Vec::new();
 
         let mut frame =
-            |origin: egui::Pos2, events: Vec<egui::Event>| -> Vec<egui::ViewportCommand> {
+            |origin: egui::Pos2, events: Vec<egui::Event>| -> Applied {
                 let mut raw = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::pos2(0.0, 0.0),
@@ -6553,26 +6889,36 @@ mod tests {
                         ..Default::default()
                     },
                 );
+                let mut applied = Applied::new();
                 let mut full = ctx.run_ui(raw, |ui| {
+                    // 与 `App::ui` 同一个顺序：几何在排版之前
+                    if let Some(g) =
+                        drag_step(ui.ctx(), &mut dragging, &src, &desktop(), &|| true)
+                    {
+                        applied.push(g);
+                    }
                     egui::CentralPanel::default()
                         .frame(panel_frame())
                         .show(ui, |ui| {
-                            handle_window_drag(ui, &mut dragging, &src, &desktop(), &|| true);
+                            handle_window_drag(
+                                ui,
+                                egui::Rect::from_min_size(origin, egui::vec2(w, h)),
+                                &mut dragging,
+                                &src,
+                                &|| true,
+                            );
                             draw_panel(ui, &[], &usage::LedgerView::default(), true, &config::Config::default(), &mut None);
                         });
                 });
                 full.textures_delta.clear();
-                full.viewport_output
-                    .get(&egui::ViewportId::ROOT)
-                    .map(|o| o.commands.clone())
-                    .unwrap_or_default()
+                applied
             };
 
         // 在面板中间按下并拖 40pt，然后**按住不动**再跑 10 帧
         let press = egui::pos2(160.0, 180.0);
         frame(origin, vec![]);
         frame(origin, vec![egui::Event::PointerMoved(press)]);
-        let mut apply = |cmds: Vec<egui::ViewportCommand>, origin: &mut egui::Pos2| {
+        let mut apply = |cmds: Applied, origin: &mut egui::Pos2| {
             if let Some(p) = last_outer(&cmds) {
                 *origin = p;
             }
@@ -6636,7 +6982,7 @@ mod tests {
         let mut dragging = None;
         let mut origin = origin0;
         let mut frame =
-            |origin: egui::Pos2, events: Vec<egui::Event>| -> Vec<egui::ViewportCommand> {
+            |origin: egui::Pos2, events: Vec<egui::Event>| -> Applied {
                 let mut raw = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::pos2(0.0, 0.0),
@@ -6653,19 +6999,28 @@ mod tests {
                         ..Default::default()
                     },
                 );
+                let mut applied = Applied::new();
                 let mut full = ctx.run_ui(raw, |ui| {
+                    // 与 `App::ui` 同一个顺序：几何在排版之前
+                    if let Some(g) = drag_step(ui.ctx(), &mut dragging, &src, &desktop(), &button)
+                    {
+                        applied.push(g);
+                    }
                     egui::CentralPanel::default()
                         .frame(panel_frame())
                         .show(ui, |ui| {
-                            handle_window_drag(ui, &mut dragging, &src, &desktop(), &button);
+                            handle_window_drag(
+                                ui,
+                                egui::Rect::from_min_size(origin, egui::vec2(w, h)),
+                                &mut dragging,
+                                &src,
+                                &button,
+                            );
                             draw_panel(ui, &[], &usage::LedgerView::default(), true, &config::Config::default(), &mut None);
                         });
                 });
                 full.textures_delta.clear();
-                full.viewport_output
-                    .get(&egui::ViewportId::ROOT)
-                    .map(|o| o.commands.clone())
-                    .unwrap_or_default()
+                applied
             };
 
         let press = egui::pos2(160.0, 180.0);

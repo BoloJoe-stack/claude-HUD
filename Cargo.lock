@@ -610,11 +610,12 @@ dependencies = [
 
 [[package]]
 name = "claude-hud"
-version = "1.2.4"
+version = "1.2.5"
 dependencies = [
  "chrono",
  "eframe",
  "egui",
+ "raw-window-handle",
  "serde",
  "serde_json",
 ]
