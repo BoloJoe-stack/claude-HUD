@@ -962,11 +962,33 @@ fn spawn_poller(
         let mut last_registry: Option<crate::registry::Registry> = None;
         while alive.load(Ordering::Relaxed) {
             let now = chrono::Local::now().timestamp();
-            let rows = poll_once(&dir, &mut deltas, &mut offsets, &mut dead_streak, &cfg, now);
-            scanner.scan(usage::today());
-            // 运行中会话的实时名字：改名当场就落在这个目录里，不必等转录重写
-            // （用户 2026-12-03 报的「VS Code 改名 HUD 不变」）。
-            let registry = crate::registry::load_from(&claude_sessions);
+            // ⚠️ **一轮扫描里的 panic 不许带走整条轮询线程**：线程一死，`snapshot`
+            // 就再没人写，界面会**永远冻在最后一帧**——2026-12-11 真机就是这样
+            // （`truncate_units` 在汉字中间截断 panic，10:15 之后五个多小时仍画着
+            // 早已退出的会话，用户报"出现了已经没有运行的对话"）。
+            // 增量状态可能被 panic 打断在半路，所以整组清空、下一轮从磁盘重读。
+            let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let rows = poll_once(&dir, &mut deltas, &mut offsets, &mut dead_streak, &cfg, now);
+                scanner.scan(usage::today());
+                // 运行中会话的实时名字：改名当场就落在这个目录里，不必等转录重写
+                // （用户 2026-12-03 报的「VS Code 改名 HUD 不变」）。
+                let registry = crate::registry::load_from(&claude_sessions);
+                (rows, registry)
+            }));
+            let Ok((rows, registry)) = polled else {
+                // 细节已由全局 panic hook 记成 `★ PANIC …`；这里只说明"这一轮作废"。
+                deltas.clear();
+                offsets.clear();
+                dead_streak.clear();
+                diag_log("★ poll 这一轮 panic：增量状态已清空，下一轮从头重读");
+                // 不更新快照、不唤醒 UI，直接按正常间隔进下一轮（panic 连续发生也不会空转）。
+                let mut slept = Duration::ZERO;
+                while slept < interval && alive.load(Ordering::Relaxed) {
+                    std::thread::sleep(slice);
+                    slept += slice;
+                }
+                continue;
+            };
             if last_registry.as_ref() != Some(&registry) {
                 diag_log(&format!(
                     "registry {} 条：{registry:?}",

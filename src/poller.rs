@@ -252,12 +252,22 @@ fn truncate_units(s: &str, max: usize) -> String {
         kept.push(c);
     }
     // 别把拉丁单词切成半个：往回退到这个单词之前（中文照常从字间断）。
+    //
+    // ⚠️ 退到的那个分隔符**不一定是 1 字节**：`rfind` 给的是**字节**下标，而这里
+    // 找的是"最后一个非 ASCII 字母数字字符"——汉字就是 3 字节。原先写 `cut + 1`
+    // 会在汉字后紧跟拉丁词、且恰好从词中间截断时切在**半个字符**上
+    // （`2026-12-11 10:15` 真机 panic：`assertion failed: self.is_char_boundary`，
+    // 轮询线程当场死掉，挂件冻住五个小时仍画着早已退出的会话）。
+    // 边界必须按**那个字符自己的字节长度**推进。
     if let Some(last) = kept.chars().last()
         && last.is_ascii_alphanumeric()
         && s.chars().nth(kept.chars().count()).is_some_and(|c| c.is_ascii_alphanumeric())
-        && let Some(cut) = kept.rfind(|c: char| !c.is_ascii_alphanumeric())
+        && let Some((cut, cut_ch)) = kept
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !c.is_ascii_alphanumeric())
     {
-        kept.truncate(cut + 1);
+        kept.truncate(cut + cut_ch.len_utf8());
     }
     let kept = kept.trim_end();
     if kept.is_empty() {
@@ -385,6 +395,29 @@ mod tests {
         ];
         for (raw, want) in cases {
             assert_eq!(simplify_title(raw), want, "输入 {raw:?}");
+        }
+    }
+
+    /// 2026-12-11 真机 panic 的原样输入（会话 `76b10a4b` 的 firstPrompt）。
+    ///
+    /// 汉字**直接贴着**拉丁词、且额度正好从那个词中间切开时，旧实现用
+    /// `kept.truncate(cut + 1)` 把下标推进到汉字（3 字节）的**第二个字节**上 ⇒
+    /// `assertion failed: self.is_char_boundary(new_len)` ⇒ 轮询线程死掉、
+    /// 挂件冻在那一刻的画面（用户报"出现了已经没有运行的对话"）。
+    #[test]
+    fn a_chinese_char_glued_to_a_latin_word_is_never_cut_mid_character() {
+        let raw = "hindsightai/hindsight 你去github搜一下这个项目，并且评估对我们的意义";
+        // 不 panic 是硬要求；退到拉丁词整词之前（汉字本来就可以从字间断）。
+        assert_eq!(simplify_title(raw), "hindsightai/hindsight 你去…");
+
+        // 一般化：任何"汉字紧贴拉丁词"的输入都不许切出半个字符（切了就 panic），
+        // 且留下的部分必须是原文的前缀 —— 别顺手改了别的字符。
+        for head in ["项目", "看", "继续这个", "hud"] {
+            let s = format!("{head}abcdefghijklmnopqrstuvwxyz0123456789");
+            let out = truncate_units(&s, TITLE_MAX_UNITS);
+            assert!(out.ends_with('…'), "{s:?} → {out:?}");
+            let kept = out.trim_end_matches('…');
+            assert!(!kept.is_empty() && s.starts_with(kept), "{s:?} → {out:?}");
         }
     }
 
