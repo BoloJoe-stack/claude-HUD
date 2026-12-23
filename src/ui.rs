@@ -5922,4 +5922,412 @@ mod tests {
             .count();
         assert!(ink > 30, "缺中文字体时数字计时仍必须画出来（墨迹像素 {}）", ink);
     }
+
+    // ---- ticket 07：补齐原版 124 条 UI 判据测试中缺失的可迁移项 ------------------
+
+    #[test]
+    fn the_minimum_height_fits_the_header_and_one_whole_session() {
+        let mut a = row("会话甲", State::Working, 3599);
+        a.session_id = "a".into();
+        a.subagent_count = 3;
+        let mut b = row("会话乙", State::Done, 12);
+        b.session_id = "b".into();
+        let frame = run_ops_sized(
+            &[a, b],
+            MIN_INNER_WIDTH,
+            MIN_INNER_HEIGHT,
+            &config::Config::default(),
+        );
+        let header = text_rect_of(&frame, "● claude 会话 · 2 个");
+        assert!(header.bottom() < MIN_INNER_HEIGHT, "顶栏超出最小高度：{header:?}");
+        let ctx = text_rect_of(&frame, "上下文 36%");
+        assert!(
+            ctx.bottom() < MIN_INNER_HEIGHT,
+            "最小高度 {MIN_INNER_HEIGHT} 下第一条会话第二行画到 {}（窗口外）",
+            ctx.bottom()
+        );
+        let texts = drawn_texts(&frame);
+        assert!(
+            !texts.iter().any(|(t, _, _)| t == "会话乙"),
+            "装不下的第二条会话必须整条不画：{texts:?}"
+        );
+    }
+
+    #[test]
+    fn in_the_right_group_the_state_word_sits_left_of_the_timer() {
+        let texts = drawn_texts(&run_at(&[row("x", State::Working, 125)], 320.0));
+        let (state_l, state_r) = x_span(&texts, "工作中");
+        let (clock_l, _) = x_span(&texts, "02:05");
+        assert!(state_l < clock_l, "状态词必须在计时左边：{state_l} vs {clock_l}");
+        assert!(
+            ((clock_l - state_r) - ITEM_SPACING_X).abs() < 0.01,
+            "状态词与计时之间应正好一个 item_spacing.x（{ITEM_SPACING_X}pt），实测 {}",
+            clock_l - state_r
+        );
+    }
+
+    #[test]
+    fn every_session_is_drawn_when_there_are_more_sessions_than_fit() {
+        let rows: Vec<view::Row> = (0..4)
+            .map(|i| {
+                let mut r = row(&format!("会{i}"), State::Done, 10 * (i + 1));
+                r.session_id = format!("s{i}");
+                r.context_pct = Some(0.1 * (i + 1) as f32);
+                r
+            })
+            .collect();
+        let frame = run_ops_sized(&rows, 320.0, 700.0, &config::Config::default());
+        let texts = drawn_texts(&frame);
+        for i in 0..4 {
+            for needle in [format!("会{i}"), format!("上下文 {}%", (i + 1) * 10)] {
+                assert!(
+                    texts.iter().any(|(t, _, _)| *t == needle),
+                    "{needle:?} 没画出来：{:?}",
+                    texts.iter().map(|(t, _, _)| t.as_str()).collect::<Vec<_>>()
+                );
+            }
+        }
+        let lim = inner_right(320.0);
+        for needle in ["00:10", "00:40"] {
+            let (_, right) = x_span(&texts, needle);
+            assert!(
+                (right - lim).abs() < 0.01,
+                "{needle:?} 右缘 {right} 未落在内容右界 {lim}"
+            );
+        }
+        assert_eq!(horizontal_rule_ys(&frame).len(), 5, "顶栏下 1 条 + 每个会话各 1 条（含最后一条）");
+    }
+
+    #[test]
+    fn a_digit_heavy_name_gets_the_full_budget_not_a_digit_shrunk_one() {
+        let te = test_engine();
+        let width_in = |s: &str| te.measure(s, NAME_SIZE, Family::Text);
+        let shown = |name: &str| {
+            drawn_texts(&run_at(&[row(name, State::Done, 10)], 260.0))
+                .into_iter()
+                .map(|(t, _, _)| t)
+                .find(|t| {
+                    let stem = t.trim_end_matches('…');
+                    stem.chars().count() >= 4 && name.starts_with(stem)
+                })
+                .unwrap_or_else(|| panic!("没认出会名 {name:?}（可能没被截断）"))
+        };
+        let digits_name = "2026-09-15 v3 示例项目报告排版修复 20260915 第二版";
+        let cjk_name = "示例项目报告排版修复第二版第三次修订最终稿再改一版";
+        let (a, b) = (shown(digits_name), shown(cjk_name));
+        assert!(
+            a.ends_with('…') && b.ends_with('…'),
+            "构造失败：两个名字都必须在 260pt 下被截断（拿到 {a:?} / {b:?}）"
+        );
+        let (wa, wb) = (width_in(&a), width_in(&b));
+        assert!(
+            (wa - wb).abs() < 15.0,
+            "带数字的名字占 {wa}pt、纯中文占 {wb}pt（两者都该用满额度）"
+        );
+    }
+
+    #[test]
+    fn the_context_line_is_three_quarters_of_the_state_word() {
+        let frame = run_at(&[row("AAA", State::Done, 10)], 320.0);
+        let size_of = |needle: &str| {
+            frame
+                .ops
+                .iter()
+                .find_map(|op| match op {
+                    DrawOp::Text { text, size, family, .. } if text == needle => Some((*size, *family)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("没画出 {needle:?}"))
+        };
+        let (ctx_size, ctx_fam) = size_of("上下文 36%");
+        let (state_size, state_fam) = size_of("完成");
+        let ratio = ctx_size / state_size;
+        assert!(
+            (ratio - 0.75).abs() < 0.01,
+            "占比行字号 {ctx_size} / 状态词字号 {state_size} = {ratio}，应为 0.75"
+        );
+        let h_ctx = paint::nominal_height(ctx_size, ctx_fam);
+        let h_state = paint::nominal_height(state_size, state_fam);
+        assert!(
+            (h_ctx / h_state - 0.75).abs() < 0.06,
+            "占比行名义字高 {h_ctx} / 状态词名义字高 {h_state} 应约为 0.75"
+        );
+    }
+
+    #[test]
+    fn panel_is_plain_white_opaque_rounded_and_has_no_border() {
+        assert_eq!(PANEL_FILL, Color32::WHITE);
+        assert_eq!(PANEL_FILL.a(), 255);
+        assert_eq!(PANEL_ROUNDING, 10.0);
+        let te = test_engine();
+        let frame = layout_panel(
+            &te,
+            &[row("样例项目", State::Working, 72)],
+            &usage::LedgerView::default(),
+            true,
+            &config::Config::default(),
+            None,
+            Vec2::new(DEFAULT_INNER_W, DEFAULT_INNER_H),
+        );
+        let borders = frame.ops.iter().filter(|op| {
+            matches!(op, DrawOp::Rect { rect, color, .. }
+                if *color == PANEL_FILL && rect.width() >= DEFAULT_INNER_W - 0.01)
+        }).count();
+        assert_eq!(borders, 0, "面板白底不该作为内容矩形重复绘制");
+        let mut surf = native::Surface::new(DEFAULT_INNER_W as usize, DEFAULT_INNER_H as usize).unwrap();
+        surf.clear_opaque(PANEL_FILL);
+        paint::render_ops(surf.dc(), &frame.ops, &te, 1.0);
+        surf.apply_rounding(PANEL_ROUNDING);
+        let px = surf.pixels_mut();
+        assert_eq!(px[0], 0, "圆角外应透明");
+        assert_eq!(px[206 * DEFAULT_INNER_W as usize + 160], 0xFFFF_FFFF, "面板空白处应为不透明白");
+        let semi = px.iter().filter(|&&p| {
+            let a = p >> 24;
+            a > 0 && a < 255
+        }).count();
+        assert!(semi > 0, "圆角边缘必须有抗锯齿半透明像素");
+    }
+
+    #[test]
+    fn pressing_on_text_still_drags_the_window() {
+        let desk = big_desktop();
+        let outer = Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 360.0));
+        for (name, press) in [
+            ("顶栏文字", pos2(40.0, 16.0)),
+            ("会名文字", pos2(60.0, 54.0)),
+        ] {
+            let geo = drag_geo(press, vec2(20.0, 0.0), outer, &desk)
+                .unwrap_or_else(|| panic!("{name}：按下应能拖动窗口"));
+            assert_eq!(geo.pos, pos2(20.0, 0.0), "{name}：窗口原点应右移 20");
+            assert!(geo.inner.is_none(), "{name}：不该被当成缩放");
+        }
+    }
+
+    #[test]
+    fn the_interactive_rect_is_the_whole_window_not_the_content_area() {
+        let win = Rect::from_min_size(Pos2::ZERO, Vec2::new(DEFAULT_INNER_W, MIN_INNER_HEIGHT));
+        assert!(resize_direction_at(win, pos2(1.0, 80.0)).is_some(), "左缘 1pt 处应可缩放");
+        assert!(resize_direction_at(win, pos2(4.0, 80.0)).is_some(), "内边距里的 4pt 也算边缘带");
+        assert!(resize_direction_at(win, pos2(160.0, 80.0)).is_none(), "中间是移动区");
+        let geo = drag_geo(
+            pos2(4.0, 80.0),
+            vec2(12.0, 0.0),
+            win,
+            &big_desktop(),
+        )
+        .expect("内边距处按下应开始缩放");
+        let size = geo.inner.expect("宽度缩放应改尺寸");
+        assert!((size.x - (DEFAULT_INNER_W - 12.0)).abs() < 0.01, "应往右拖变窄 12");
+    }
+
+    #[test]
+    fn a_drag_at_150_percent_follows_the_cursor_in_physical_pixels() {
+        let ppp = 1.5_f32;
+        let outer = Rect::from_min_size(pos2(100.0, 100.0), vec2(320.0, 380.0));
+        let press = pos2(260.0, 280.0);
+        let session = DragSession {
+            kind: DragKind::Move,
+            outer,
+            inner: outer,
+            pointer: press.to_vec2(),
+            last: None,
+        };
+        let delta_logical = vec2(30.0 / ppp, 15.0 / ppp);
+        let geo = plan_drag(
+            &session,
+            press.to_vec2() + delta_logical,
+            Vec2::ZERO,
+            &big_desktop(),
+        )
+        .expect("应算出移动几何");
+        assert!((geo.pos.x - 120.0).abs() < 0.01 && (geo.pos.y - 110.0).abs() < 0.01, "逻辑原点 {geo:?}");
+        let (x, y, _) = window::to_pixels(geo.pos, None, ppp).unwrap();
+        let (x0, y0, _) = window::to_pixels(outer.min, None, ppp).unwrap();
+        assert_eq!((x - x0, y - y0), (30, 15), "物理像素位移必须跟手 (30,15)");
+    }
+
+    #[test]
+    fn resizing_from_the_left_edge_converges_while_the_cursor_stands_still() {
+        let outer = Rect::from_min_size(pos2(100.0, 100.0), vec2(320.0, 360.0));
+        let press = pos2(101.0, 280.0);
+        let session = DragSession {
+            kind: DragKind::Resize(ResizeDirection::West),
+            outer,
+            inner: outer,
+            pointer: press.to_vec2(),
+            last: None,
+        };
+        let cursor_now = pos2(51.0, 280.0);
+        let g1 = plan_drag(&session, cursor_now.to_vec2(), Vec2::ZERO, &big_desktop()).unwrap();
+        let g2 = plan_drag(&session, cursor_now.to_vec2(), Vec2::ZERO, &big_desktop()).unwrap();
+        assert_eq!(g1, g2, "光标不动时几何必须收敛（不许正反馈漂移）");
+        let size = g1.inner.expect("应带尺寸");
+        assert!((g1.pos.x - 50.0).abs() < 0.01, "原点应左移到 50：{}", g1.pos.x);
+        assert!((size.x - 370.0).abs() < 0.01, "宽度应变成 370：{}", size.x);
+        assert!((g1.pos.x + size.x - 420.0).abs() < 0.01, "右缘必须钉死在原处 420");
+    }
+
+    fn bar_colors_by_y(frame: &FrameResult) -> Vec<((u8, u8, u8), f32)> {
+        let mut v: Vec<((u8, u8, u8), f32)> = frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Rect { rect, color, .. }
+                    if (rect.width() - BAR_WIDTH).abs() < 0.01
+                        && (rect.height() - BAR_HEIGHT).abs() < 0.01 =>
+                {
+                    Some(((color.r(), color.g(), color.b()), rect.center().y))
+                }
+                _ => None,
+            })
+            .collect();
+        v.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        v
+    }
+
+    #[test]
+    fn the_visible_sessions_are_all_differently_coloured_even_if_more_sessions_exist() {
+        let rows: Vec<view::Row> = (0..8)
+            .map(|i| {
+                let mut r = row(&format!("会话{i}"), State::Done, 10 * (i + 1));
+                r.session_id = format!("t0-{i}");
+                r.context_pct = Some(0.1 * (i + 1) as f32);
+                r
+            })
+            .collect();
+        let frame = run_ops_sized(&rows, DEFAULT_INNER_W, DEFAULT_INNER_H, &config::Config::default());
+        let drawn = bar_colors_by_y(&frame);
+        assert_eq!(drawn.len(), 4, "默认尺寸下该画出 4 条色块：{drawn:?}");
+        let uniq: std::collections::HashSet<_> = drawn.iter().map(|(c, _)| *c).collect();
+        assert_eq!(uniq.len(), drawn.len(), "画出来的可见会话必须两两不同色：{drawn:?}");
+    }
+
+    #[test]
+    fn a_session_keeps_its_colour_when_the_visible_count_changes() {
+        // 夹具挑过：老算法（只按可见集合分配）在可见 3 条与 4 条时给第 2 条不同色。
+        let ids = [
+            "92276658-1e27-a1c0-8a6a-63ec24ede6a4",
+            "ae97ba94-d0ed-a82f-8f6d-05584ef8aa38",
+            "923a7369-94e3-bf91-1a61-dbe22e44158b",
+            "18f135d2-5f55-7203-3018-50c5a38fd547",
+        ];
+        let rows: Vec<view::Row> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let mut r = row(&format!("会话{i}"), State::Done, 10 * (i as i64 + 1));
+                r.session_id = (*id).to_string();
+                r
+            })
+            .collect();
+        let old_style = |fit: usize| -> Vec<Color32> {
+            greedy_palette(&rows[..fit], &want_of(&rows[..fit]))
+                .into_iter()
+                .map(|i| SESSION_COLORS[i])
+                .collect()
+        };
+        assert_ne!(
+            &old_style(3)[..3],
+            &old_style(4)[..3],
+            "夹具必须能区分新旧实现"
+        );
+        let global = assign_colors(&rows);
+        let three = colors_for_display(&rows, &global, 3);
+        let four = colors_for_display(&rows, &global, 4);
+        assert_eq!(&three[..3], &four[..3], "可见条数从 3 变 4，前 3 条颜色不许动");
+        let uniq: std::collections::HashSet<_> = four.iter().map(|c| (c.r(), c.g(), c.b())).collect();
+        assert_eq!(uniq.len(), four.len(), "可见 4 条仍须互不同色");
+    }
+
+    #[test]
+    fn resizing_the_window_does_not_recolour_the_rows_that_stay_visible() {
+        let ids = [
+            "92276658-1e27-a1c0-8a6a-63ec24ede6a4",
+            "ae97ba94-d0ed-a82f-8f6d-05584ef8aa38",
+            "923a7369-94e3-bf91-1a61-dbe22e44158b",
+            "18f135d2-5f55-7203-3018-50c5a38fd547",
+        ];
+        let rows: Vec<view::Row> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let mut r = row(&format!("会话{i}"), State::Done, 10 * (i as i64 + 1));
+                r.session_id = (*id).to_string();
+                r
+            })
+            .collect();
+        let tall = bar_colors_by_y(&run_ops_sized(&rows, DEFAULT_INNER_W, DEFAULT_INNER_H, &config::Config::default()));
+        let short = bar_colors_by_y(&run_ops_sized(&rows, DEFAULT_INNER_W, 330.0, &config::Config::default()));
+        assert_eq!(tall.len(), 4, "默认窗高应画 4 条：{tall:?}");
+        assert_eq!(short.len(), 3, "330pt 窗高应画 3 条：{short:?}");
+        for i in 0..3 {
+            assert_eq!(short[i].0, tall[i].0, "第 {i} 条会话在窗高变矮前后换了色");
+        }
+    }
+
+    #[test]
+    fn the_bar_colour_identifies_the_session_not_its_state_or_position() {
+        let a = hash_color("sess-a");
+        assert_eq!(a, hash_color("sess-a"));
+        assert_eq!(hash_color("sess-a"), hash_color(&"sess-a".to_string()));
+        let mut done = row("会话甲", State::Done, 10);
+        done.session_id = "sess-a".into();
+        let mut working = row("会话甲", State::Working, 10);
+        working.session_id = "sess-a".into();
+        let c1 = bar_colors_by_y(&run_at(&[done], 320.0))[0].0;
+        let c2 = bar_colors_by_y(&run_at(&[working], 320.0))[0].0;
+        let rgb = |c: Color32| (c.r(), c.g(), c.b());
+        assert_eq!(c1, rgb(a), "色条要用会话哈希色，不是状态色");
+        assert_eq!(c2, c1, "同一会话换状态不该换色");
+        let ids = ["sess-a", "sess-b", "sess-c", "sess-d"];
+        let colours: std::collections::HashSet<_> = ids
+            .iter()
+            .map(|i| {
+                let c = hash_color(i);
+                (c.r(), c.g(), c.b())
+            })
+            .collect();
+        assert!(colours.len() >= 3, "四个 id 至少落在 3 个不同色上");
+    }
+
+    #[test]
+    fn a_background_command_is_shown_on_the_context_line_and_both_badges_merge() {
+        let mut bg = row("样例项目", State::Working, 72);
+        bg.bg_task_count = 2;
+        let frame = run_at(&[bg], 320.0);
+        assert!(painted_texts(&frame).contains("后台 2"), "只有后台命令时应显示后台 2");
+        assert!(!painted_texts(&frame).contains("子代理"), "没有子代理时不得写子代理");
+
+        let mut both = row("样例项目", State::Working, 72);
+        both.subagent_count = 1;
+        both.bg_task_count = 3;
+        let wide = run_frame_full(
+            &[both],
+            420.0,
+            300.0,
+            &usage::LedgerView::default(),
+            true,
+            &config::Config::default(),
+            None,
+        );
+        assert!(
+            painted_texts(&wide).contains("子代理 1 后台 3"),
+            "两者都在跑且放得下时应合并成「子代理 N 后台 M」：{}",
+            painted_texts(&wide)
+        );
+    }
+
+    #[test]
+    fn only_hermes_rows_draw_no_band_and_count_only_hermes() {
+        let mut h = row("Hermes 会话", State::Done, 30);
+        h.session_id = "local-1".into();
+        h.source = view::Source::Hermes;
+        let frame = run_ops_sized(&[h], 320.0, 300.0, &config::Config::default());
+        let text = painted_texts(&frame);
+        assert!(text.contains("● 会话 · 1 个（hermes 1）"), "{text}");
+        assert!(!text.contains("claude"), "只有 hermes 时顶栏不列 claude：{text}");
+        assert_eq!(band_rects(&frame), 0, "只有一个来源时不画分区条");
+        let labels: Vec<String> = drawn_texts(&frame).into_iter().map(|(t, _, _)| t).collect();
+        assert!(!labels.iter().any(|t| t == "hermes"), "单来源不画分区条标签");
+    }
 }
