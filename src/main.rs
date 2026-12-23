@@ -20,6 +20,8 @@
 // `Progress::Tasks` 与 `build_rows` 老签名 / M4 才用的 `aggregate`），清单在
 // `docs/工作日志.md`。**不要照"警告数应为 0"去验收。**
 mod paths;
+mod geom;
+mod native;
 mod config;
 mod doctor;
 mod hook;

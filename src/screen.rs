@@ -39,7 +39,7 @@
 //! 而无头测试里那块屏的尺寸不该决定断言）；**夹取本身是纯函数**（[`clamp_origin`]），
 //! 测试全部钉在那里。
 
-use egui::{Pos2, Rect, Vec2};
+use crate::geom::{Pos2, Rect, Vec2};
 
 #[repr(C)]
 struct Point {

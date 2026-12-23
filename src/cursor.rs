@@ -60,7 +60,7 @@ pub fn left_button_down() -> bool {
 ///
 /// 失败（极少见，例如会话被切换）时返回 `None` —— 调用方**什么都不做**，
 /// 而不是拿别的数顶上：缩放期间少发一帧命令无害，拿错数会推着窗口跑。
-pub fn screen_pos() -> Option<egui::Vec2> {
+pub fn screen_pos() -> Option<crate::geom::Vec2> {
     let mut p = Point { x: 0, y: 0 };
     // SAFETY: `p` 是本函数栈上的合法结构体；`GetCursorPos` 只写这一个结构，
     // 且按文档在失败时返回 0（此时我们不读它的内容）。
@@ -68,7 +68,7 @@ pub fn screen_pos() -> Option<egui::Vec2> {
     if ok == 0 {
         None
     } else {
-        Some(egui::vec2(p.x as f32, p.y as f32))
+        Some(crate::geom::vec2(p.x as f32, p.y as f32))
     }
 }
 

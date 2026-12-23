@@ -34,7 +34,7 @@
 //! 风格与 `cursor.rs` / `screen.rs` 一致：`#[link]` 只声明用到的那一个函数，
 //! 不引 `windows` crate。
 
-use egui::{Pos2, Vec2};
+use crate::geom::{Pos2, Vec2};
 
 /// 不动尺寸（只挪位置）。
 const SWP_NOSIZE: u32 = 0x0001;
@@ -239,7 +239,7 @@ pub fn ensure_borderless(hwnd: isize) -> bool {
 /// 的关键：桌面别的地方照常点得到，而窗口的几何变化（`SetWindowPos`）在区域外看不见。
 ///
 /// 成功时系统接管 `HRGN` 的所有权（不要 `DeleteObject`）；失败要自己删，否则泄漏。
-pub fn set_region(hwnd: isize, local: egui::Rect, ppp: f32) -> bool {
+pub fn set_region(hwnd: isize, local: crate::geom::Rect, ppp: f32) -> bool {
     let Some((x, y, Some((w, h)))) = to_pixels(local.min, Some(local.size()), ppp) else {
         return false;
     };

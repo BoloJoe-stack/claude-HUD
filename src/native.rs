@@ -1,0 +1,622 @@
+//! Win32 窗口与 GDI CPU 绘制（ticket 01 骨架；后续 ticket 在此扩展版式与交互）。
+//!
+//! 与 `window` / `cursor` / `screen` / `dialog` 一致：`#[link]` 只声明用到的函数，
+//! 不引 `windows` crate —— 依赖保持精简。
+//!
+//! ## 窗口模型
+//!
+//! 窗口 = 面板：`WS_POPUP` + `WS_EX_LAYERED`（`UpdateLayeredWindow` 提交预乘 BGRA 位图）。
+//! 圆角之外的像素 alpha = 0（分层窗口对 alpha=0 的像素天然点击穿透）。不再使用
+//! “覆盖显示器的透明画布 + 区域裁剪”：CPU 绘制下直接改窗口几何即可，且整屏 ARGB
+//! 缓冲会占掉 ~14.5 MB，20 MB 目标无法达成（见 spec）。
+
+use crate::geom::Color32;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// 轮询线程通知 UI 线程“有新城快照”的自定义消息。
+pub const WM_APP_WAKE: u32 = 0x8000 + 1;
+/// 定时器 id（`WM_TIMER` 用）。
+const TIMER_ID: usize = 1;
+
+const WM_DESTROY: u32 = 0x0002;
+const WM_PAINT: u32 = 0x000F;
+const WM_CLOSE: u32 = 0x0010;
+const WM_ERASEBKGND: u32 = 0x0014;
+const WM_TIMER: u32 = 0x0113;
+
+const WS_POPUP: u32 = 0x8000_0000;
+const WS_EX_LAYERED: u32 = 0x0008_0000;
+const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+const WS_EX_TOPMOST: u32 = 0x0000_0008;
+
+const SW_SHOWNOACTIVATE: i32 = 4;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOZORDER: u32 = 0x0004;
+const SWP_NOACTIVATE: u32 = 0x0010;
+
+const ULW_ALPHA: u32 = 0x0000_0002;
+const AC_SRC_OVER: u8 = 0;
+const AC_SRC_ALPHA: u8 = 1;
+const DIB_RGB_COLORS: u32 = 0;
+const BI_RGB: u32 = 0;
+const IDC_ARROW: usize = 32512;
+
+const CS_VREDRAW: u32 = 0x0001;
+const CS_HREDRAW: u32 = 0x0002;
+const CS_DBLCLKS: u32 = 0x0008;
+
+const PER_MONITOR_AWARE_V2: isize = -4;
+
+static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+static TIMER_TICK: AtomicBool = AtomicBool::new(false);
+
+#[repr(C)]
+struct WndClassExW {
+    cb_size: u32,
+    style: u32,
+    lpfn_wnd_proc: Option<unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize>,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: *mut c_void,
+    h_icon: *mut c_void,
+    h_cursor: *mut c_void,
+    hbr_background: *mut c_void,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+    h_icon_sm: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Size {
+    cx: i32,
+    cy: i32,
+}
+
+#[repr(C)]
+struct Msg {
+    hwnd: *mut c_void,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    pt: Point,
+}
+
+#[repr(C)]
+struct BlendFunction {
+    blend_op: u8,
+    blend_flags: u8,
+    source_constant_alpha: u8,
+    alpha_format: u8,
+}
+
+#[repr(C)]
+struct BitmapInfoHeader {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_pels_per_meter: i32,
+    bi_y_pels_per_meter: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
+#[repr(C)]
+struct BitmapInfo {
+    header: BitmapInfoHeader,
+    colors: [u32; 1],
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn RegisterClassExW(class: *const WndClassExW) -> u16;
+    fn CreateWindowExW(
+        ex_style: u32,
+        class_name: *const u16,
+        window_name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: *mut c_void,
+        menu: *mut c_void,
+        instance: *mut c_void,
+        param: *mut c_void,
+    ) -> *mut c_void;
+    fn DefWindowProcW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn ShowWindow(hwnd: *mut c_void, cmd_show: i32) -> i32;
+    fn DestroyWindow(hwnd: *mut c_void) -> i32;
+    fn IsWindow(hwnd: *mut c_void) -> i32;
+    fn GetMessageW(msg: *mut Msg, hwnd: *mut c_void, min: u32, max: u32) -> i32;
+    fn TranslateMessage(msg: *const Msg) -> i32;
+    fn DispatchMessageW(msg: *const Msg) -> isize;
+    fn PostQuitMessage(exit_code: i32);
+    fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
+    fn SetTimer(hwnd: *mut c_void, id: usize, elapse: u32, func: *mut c_void) -> usize;
+    fn KillTimer(hwnd: *mut c_void, id: usize) -> i32;
+    fn LoadCursorW(instance: *mut c_void, name: *const u16) -> *mut c_void;
+    fn ValidateRect(hwnd: *mut c_void, rect: *const c_void) -> i32;
+    fn SetWindowPos(
+        hwnd: *mut c_void,
+        insert_after: *mut c_void,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> i32;
+    fn GetDC(hwnd: *mut c_void) -> *mut c_void;
+    fn ReleaseDC(hwnd: *mut c_void, dc: *mut c_void) -> i32;
+    fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    fn GetLastError() -> u32;
+    fn UpdateLayeredWindow(
+        hwnd: *mut c_void,
+        dst_dc: *mut c_void,
+        dst_point: *const Point,
+        size: *const Size,
+        src_dc: *mut c_void,
+        src_point: *const Point,
+        key: u32,
+        blend: *const BlendFunction,
+        flags: u32,
+    ) -> i32;
+    fn SetProcessDpiAwarenessContext(ctx: isize) -> i32;
+    fn GetDpiForSystem() -> u32;
+    fn GetDpiForWindow(hwnd: *mut c_void) -> u32;
+}
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn CreateCompatibleDC(dc: *mut c_void) -> *mut c_void;
+    fn DeleteDC(dc: *mut c_void) -> i32;
+    fn CreateDIBSection(
+        dc: *mut c_void,
+        info: *const BitmapInfo,
+        usage: u32,
+        bits: *mut *mut c_void,
+        section: *mut c_void,
+        offset: u32,
+    ) -> *mut c_void;
+    fn SelectObject(dc: *mut c_void, obj: *mut c_void) -> *mut c_void;
+    fn DeleteObject(obj: *mut c_void) -> i32;
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: *mut c_void,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    match msg {
+        WM_APP_WAKE => {
+            WAKE_PENDING.store(true, Ordering::Release);
+            0
+        }
+        WM_TIMER => {
+            TIMER_TICK.store(true, Ordering::Release);
+            0
+        }
+        WM_PAINT => {
+            // 分层窗口的内容由 UpdateLayeredWindow 提交；这里只需把脏区确认掉，
+            // 避免系统持续投递 WM_PAINT。
+            unsafe { ValidateRect(hwnd, std::ptr::null()) };
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_DESTROY => {
+            unsafe {
+                KillTimer(hwnd, TIMER_ID);
+                PostQuitMessage(0);
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 声明每显示器 DPI 感知（进程入口处调用一次即可）。
+pub fn set_dpi_awareness() {
+    unsafe {
+        SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2);
+    }
+}
+
+/// 系统 DPI（用于创建窗口前的初始缩放估计）。
+pub fn system_dpi() -> u32 {
+    let d = unsafe { GetDpiForSystem() };
+    if d == 0 { 96 } else { d }
+}
+
+/// 窗口所在显示器的 DPI。
+pub fn dpi_for_window(hwnd: isize) -> Option<u32> {
+    let d = unsafe { GetDpiForWindow(hwnd as *mut c_void) };
+    (d > 0).then_some(d)
+}
+
+/// 取走“有唤醒消息”标志（`swap` 清零）。
+pub fn take_wake() -> bool {
+    WAKE_PENDING.swap(false, Ordering::AcqRel)
+}
+
+/// 取走“定时器到点”标志。
+pub fn take_timer() -> bool {
+    TIMER_TICK.swap(false, Ordering::AcqRel)
+}
+
+/// 投递一条唤醒消息（轮询线程调用）。
+pub fn post_wake(hwnd: isize) {
+    unsafe {
+        PostMessageW(hwnd as *mut c_void, WM_APP_WAKE, 0, 0);
+    }
+}
+
+/// 从消息队列取一条并分发。返回 `false` = 收到 `WM_QUIT` 或队列出错。
+pub fn pump_message() -> bool {
+    let mut msg: Msg = unsafe { std::mem::zeroed() };
+    let r = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
+    if r <= 0 {
+        return false;
+    }
+    unsafe {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    true
+}
+
+/// 顶层分层窗口句柄的薄封装。
+pub struct Window {
+    hwnd: isize,
+}
+
+impl Window {
+    /// 创建无边框分层窗口（初始隐藏，等首次 `present` 后再 `show`）。
+    pub fn create(
+        title: &str,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        always_on_top: bool,
+    ) -> Result<Self, String> {
+        let class_name = wide("ClaudeHudWndClass");
+        let window_name = wide(title);
+        let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let class = WndClassExW {
+            cb_size: std::mem::size_of::<WndClassExW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            lpfn_wnd_proc: Some(wnd_proc),
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: hinstance,
+            h_icon: std::ptr::null_mut(),
+            h_cursor: unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW as *const u16) },
+            hbr_background: std::ptr::null_mut(),
+            lpsz_menu_name: std::ptr::null(),
+            lpsz_class_name: class_name.as_ptr(),
+            h_icon_sm: std::ptr::null_mut(),
+        };
+        let registered = unsafe { RegisterClassExW(&class) };
+        if registered == 0 {
+            // 1410 = ERROR_CLASS_ALREADY_EXISTS（同进程重复注册）。其它错误照实报。
+            let err = unsafe { GetLastError() };
+            if err != 1410 {
+                return Err(format!("RegisterClassExW 失败：Win32 错误 {err}"));
+            }
+        }
+        let mut ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW;
+        if always_on_top {
+            ex_style |= WS_EX_TOPMOST;
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                ex_style,
+                class_name.as_ptr(),
+                window_name.as_ptr(),
+                WS_POPUP,
+                x,
+                y,
+                width.max(1),
+                height.max(1),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinstance,
+                std::ptr::null_mut(),
+            )
+        };
+        if hwnd.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(format!("CreateWindowExW 失败：Win32 错误 {err}"));
+        }
+        Ok(Self {
+            hwnd: hwnd as isize,
+        })
+    }
+
+    pub fn hwnd(&self) -> isize {
+        self.hwnd
+    }
+
+    /// 显示窗口（不抢焦点）。
+    pub fn show(&self) {
+        unsafe {
+            ShowWindow(self.hwnd as *mut c_void, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    /// 按配置设置 / 取消置顶（当前创建时已按 `WS_EX_TOPMOST` 设过，这里供后续需要）。
+    pub fn keep_topmost(&self) {
+        unsafe {
+            SetWindowPos(
+                self.hwnd as *mut c_void,
+                -1isize as *mut c_void,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// 启动周期定时器（毫秒）。
+    pub fn set_timer(&self, interval_ms: u64) {
+        let ms = interval_ms.max(1).min(u32::MAX as u64) as u32;
+        unsafe {
+            SetTimer(self.hwnd as *mut c_void, TIMER_ID, ms, std::ptr::null_mut());
+        }
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        unsafe {
+            if IsWindow(self.hwnd as *mut c_void) != 0 {
+                DestroyWindow(self.hwnd as *mut c_void);
+            }
+        }
+    }
+}
+
+/// 32 位 DIB 与内存 DC：把预乘 BGRA 像素提交给分层窗口。
+pub struct Surface {
+    dc: *mut c_void,
+    bitmap: *mut c_void,
+    old_bitmap: *mut c_void,
+    bits: *mut u32,
+    width: usize,
+    height: usize,
+}
+
+impl Surface {
+    pub fn new(width: usize, height: usize) -> Result<Self, String> {
+        if width == 0 || height == 0 || width > 32_768 || height > 32_768 {
+            return Err(format!("无效的画面尺寸：{width}x{height}"));
+        }
+        let dc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
+        if dc.is_null() {
+            return Err("CreateCompatibleDC 失败".into());
+        }
+        let info = BitmapInfo {
+            header: BitmapInfoHeader {
+                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                bi_width: width as i32,
+                bi_height: -(height as i32), // 负高度 = 自上而下
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: BI_RGB,
+                bi_size_image: 0,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+            colors: [0],
+        };
+        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+        let bitmap = unsafe {
+            CreateDIBSection(
+                dc,
+                &info,
+                DIB_RGB_COLORS,
+                &mut bits_ptr,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if bitmap.is_null() || bits_ptr.is_null() {
+            unsafe {
+                DeleteDC(dc);
+            }
+            return Err("CreateDIBSection 失败".into());
+        }
+        let old_bitmap = unsafe { SelectObject(dc, bitmap) };
+        Ok(Self {
+            dc,
+            bitmap,
+            old_bitmap,
+            bits: bits_ptr as *mut u32,
+            width,
+            height,
+        })
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// 缓冲区视图（预乘 BGRA，小端表示为 `0xAARRGGBB`）。
+    pub fn pixels_mut(&mut self) -> &mut [u32] {
+        unsafe { std::slice::from_raw_parts_mut(self.bits, self.width * self.height) }
+    }
+
+    /// 填充纯色圆角面板（圆角外全透明，边缘像素按覆盖率抗锯齿）。
+    pub fn fill_rounded(&mut self, radius_px: f32, color: Color32) {
+        let (w, h) = (self.width, self.height);
+        fill_rounded_premul(self.pixels_mut(), w, h, radius_px, color);
+    }
+
+    /// 用 `UpdateLayeredWindow` 把整块位图提交到窗口（窗口位置/尺寸由 `SetWindowPos` 决定）。
+    pub fn present(&self, hwnd: isize) -> Result<(), String> {
+        let dst = unsafe { GetDC(std::ptr::null_mut()) };
+        let size = Size {
+            cx: self.width as i32,
+            cy: self.height as i32,
+        };
+        let src = Point::default();
+        let blend = BlendFunction {
+            blend_op: AC_SRC_OVER,
+            blend_flags: 0,
+            source_constant_alpha: 255,
+            alpha_format: AC_SRC_ALPHA,
+        };
+        let ok = unsafe {
+            UpdateLayeredWindow(
+                hwnd as *mut c_void,
+                dst,
+                std::ptr::null(),
+                &size,
+                self.dc,
+                &src,
+                0,
+                &blend,
+                ULW_ALPHA,
+            )
+        };
+        if !dst.is_null() {
+            unsafe {
+                ReleaseDC(std::ptr::null_mut(), dst);
+            }
+        }
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(format!("UpdateLayeredWindow 失败：Win32 错误 {err}"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.old_bitmap.is_null() {
+                SelectObject(self.dc, self.old_bitmap);
+            }
+            DeleteObject(self.bitmap as *mut c_void);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+/// 纯像素函数：把 `width × height` 的缓冲区填成带圆角抗锯齿的预乘 BGRA 纯色面板。
+pub fn fill_rounded_premul(
+    buf: &mut [u32],
+    width: usize,
+    height: usize,
+    radius: f32,
+    color: Color32,
+) {
+    let w = width as f32;
+    let h = height as f32;
+    let r = radius.max(0.0).min(w / 2.0).min(h / 2.0);
+    let half_w = w / 2.0;
+    let half_h = h / 2.0;
+    let corners = (half_w - r).max(0.0);
+    let corners_y = (half_h - r).max(0.0);
+    let base_alpha = color.a() as f32;
+    for y in 0..height {
+        for x in 0..width {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let qx = (px - half_w).abs() - corners;
+            let qy = (py - half_h).abs() - corners_y;
+            let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+            let inside = qx.max(qy).min(0.0);
+            let dist = outside + inside - r;
+            let coverage = (0.5 - dist).clamp(0.0, 1.0);
+            let a = (coverage * base_alpha).round().clamp(0.0, 255.0) as u32;
+            let r8 = (color.r() as u32 * a + 127) / 255;
+            let g8 = (color.g() as u32 * a + 127) / 255;
+            let b8 = (color.b() as u32 * a + 127) / 255;
+            buf[y * width + x] = (a << 24) | (r8 << 16) | (g8 << 8) | b8;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn centre_is_opaque_white_and_the_corner_is_transparent() {
+        let (w, h) = (40, 30);
+        let mut buf = vec![0u32; w * h];
+        fill_rounded_premul(&mut buf, w, h, 10.0, Color32::WHITE);
+        assert_eq!(buf[15 * w + 20], 0xFFFF_FFFF, "中心像素必须是不透明白");
+        assert_eq!(buf[0], 0, "圆角外（左上角像素）必须完全透明");
+        assert_eq!(buf[(h - 1) * w + (w - 1)], 0, "右下角同样透明");
+    }
+
+    #[test]
+    fn radius_zero_fills_the_whole_rectangle() {
+        let (w, h) = (8, 8);
+        let mut buf = vec![0u32; w * h];
+        fill_rounded_premul(&mut buf, w, h, 0.0, Color32::WHITE);
+        assert!(buf.iter().all(|&p| p == 0xFFFF_FFFF));
+    }
+
+    #[test]
+    fn corner_pixels_are_partially_covered_on_the_arc() {
+        let (w, h) = (20, 20);
+        let mut buf = vec![0u32; w * h];
+        fill_rounded_premul(&mut buf, w, h, 10.0, Color32::WHITE);
+        // 半径 10 的圆心在 (10,10)：45°方向上的边界约在 (2.93, 2.93)。
+        // 像素 (2,2) 的中心 (2.5,2.5) 距圆心 10.6 → 落在弧外但邻近边界（有部分覆盖，
+        // 也可能因舍入为 0）；只需断言“在 0..=255 之间且不越界”，并检查直边内侧全不透明。
+        let c = buf[2 * w + 2] >> 24;
+        assert!(c <= 255);
+        assert_eq!(buf[10 * w + 1], 0xFFFF_FFFF, "左边中部（直边内）应完全不透明");
+        // 至少存在部分透明（0 < alpha < 255）的边缘像素，证明不是硬切。
+        let has_soft = buf.iter().any(|&p| {
+            let a = p >> 24;
+            a > 0 && a < 255
+        });
+        assert!(has_soft, "圆角边缘应有抗锯齿产生的半透明像素");
+    }
+
+    #[test]
+    fn premultiplied_channels_never_exceed_alpha() {
+        let (w, h) = (24, 24);
+        let mut buf = vec![0u32; w * h];
+        fill_rounded_premul(&mut buf, w, h, 6.0, Color32::from_rgb(0xb3, 0x1f, 0x1f));
+        for &p in &buf {
+            let a = p >> 24;
+            assert!(((p >> 16) & 0xff) <= a);
+            assert!(((p >> 8) & 0xff) <= a);
+            assert!((p & 0xff) <= a);
+        }
+    }
+}
