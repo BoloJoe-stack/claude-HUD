@@ -9,6 +9,7 @@ use crate::config;
 use crate::geom::{Color32, Pos2, Rect, ResizeDirection, Vec2, vec2};
 use crate::model::State;
 use crate::native;
+use crate::paint::{self, DrawOp, Family, TextEngine};
 use crate::paths;
 use crate::poller;
 use crate::procinfo;
@@ -348,8 +349,14 @@ pub fn run() -> Result<(), String> {
     let mut cfg = config::load_from(&paths::real_config_path());
 
     // 中文字体探测：与旧版相同的候选表与头部自洽性检查。读完即丢字节
-    // （GDI 渲染阶段在 ticket 02 才真正装字体，此处不把整份字体常驻内存）。
-    let cjk_found = pick_font(&font_candidates()).is_some();
+    // （GDI 只拿系统字体面名，不把整份字体常驻内存）。
+    let picked = pick_font(&font_candidates());
+    let cjk_found = picked.is_some();
+    let cjk_face = picked
+        .as_ref()
+        .and_then(|(path, _)| path.file_name().and_then(|n| n.to_str()))
+        .and_then(paint::face_for_font_file);
+    drop(picked);
     if !cjk_found {
         crate::dialog::show_message(
             "claude-hud · 中文字体缺失",
@@ -408,6 +415,7 @@ pub fn run() -> Result<(), String> {
     let mut surface = native::Surface::new(wpx as usize, hpx as usize)?;
     surface.fill_rounded(PANEL_ROUNDING * ppp, PANEL_FILL);
     surface.present(hwnd)?;
+    let engine = TextEngine::new(cjk_face, ppp);
     win.show();
     win.set_timer(cfg.poll_interval_ms);
 
@@ -427,6 +435,7 @@ pub fn run() -> Result<(), String> {
     let snapshot: Snapshot = Arc::new(Mutex::new(SnapshotData::default()));
     let alive = Arc::new(AtomicBool::new(true));
     let worker = spawn_poller(cfg.clone(), Arc::clone(&snapshot), hwnd, Arc::clone(&alive));
+    let overrides = crate::names::load_from(&paths::real_names_dir());
 
     while native::pump_message() {
         let woke = native::take_wake();
@@ -434,8 +443,7 @@ pub fn run() -> Result<(), String> {
         if !woke && !tick {
             continue;
         }
-        // 只读快照（克隆几行 + 一份账本视图）：数据链路在 ticket 01 保持存活，
-        // ticket 02 起据此排版绘制。本票画面仍是纯白圆角面板。
+        // 只读快照（克隆几行 + 一份账本视图）：IO 全在后台线程。
         let snap: SnapshotData = snapshot.lock().map(|r| r.clone()).unwrap_or_default();
         static FIRST_WAKE_LOGGED: AtomicBool = AtomicBool::new(false);
         if woke && !FIRST_WAKE_LOGGED.swap(true, Ordering::AcqRel) {
@@ -446,12 +454,50 @@ pub fn run() -> Result<(), String> {
                 snap.ledger.total
             ));
         }
-        let _ = surface.present(hwnd);
+        let mut rows = snap.rows;
+        crate::registry::apply(&mut rows, &snap.registry);
+        crate::names::apply(&mut rows, &overrides);
+        if render_frame(
+            &mut surface,
+            &engine,
+            hwnd,
+            &rows,
+            &snap.ledger,
+            snap.first_scan_done,
+            &cfg,
+        )
+        .is_err()
+        {
+            // 单帧提交失败不终止挂件：下一轮会重画。
+            diag_log("一帧提交失败（UpdateLayeredWindow），下一轮重试");
+        }
     }
 
     alive.store(false, Ordering::Relaxed);
     let _ = worker.join();
     Ok(())
+}
+
+/// 按当前快照排一帧并提交到分层窗口。
+fn render_frame(
+    surface: &mut native::Surface,
+    engine: &TextEngine,
+    hwnd: isize,
+    rows: &[view::Row],
+    ledger: &usage::LedgerView,
+    first_scan_done: bool,
+    cfg: &config::Config,
+) -> Result<(), String> {
+    let ppp = engine.ppp();
+    let size = Vec2::new(
+        surface.width() as f32 / ppp,
+        surface.height() as f32 / ppp,
+    );
+    let frame = layout_panel(engine, rows, ledger, first_scan_done, cfg, None, size);
+    surface.clear_opaque(PANEL_FILL);
+    paint::render_ops(surface.dc(), &frame.ops, engine, ppp);
+    surface.apply_rounding(PANEL_ROUNDING * ppp);
+    surface.present(hwnd)
 }
 
 
@@ -1542,8 +1588,12 @@ fn fmt_agents_and_background(agents: u32, bg: u32) -> String {
 const ELLIPSIS: &str = "…";
 
 /// 会名额度之外再留的余量，防子像素舍入把最后一个像素还回去。
-/// 1px 的代价换"计时一定不越界"，划算。
-const WIDTH_RESERVE: f32 = 1.0;
+///
+/// ticket 02 从 1.0 调到 2.75：GDI 整数像素度量下，取 1.0 会让长计时（6 字符）
+/// 档在 220pt 就挤进两个字（破坏 `MIN_INNER_WIDTH = 222` 的裁定）；2.75 使第一个
+/// 够宽宽度精确落在 222。代价是 25 字长名的极限情形比旧版少显示 1 个字
+/// （GDI 与 egui 浮点度量约 1.5pt 的差），见 ticket 02 回传。
+const WIDTH_RESERVE: f32 = 2.75;
 
 
 fn truncate_to_width(name: &str, budget: f32, measure: impl Fn(&str) -> f32) -> String {
@@ -1697,6 +1747,507 @@ fn plan_auto_fit(
         }
     }
     Some((vec2(inner.width(), height), pos))
+}
+
+
+// ---- 版面布局（ticket 02：显示列表）-----------------------------------------
+//
+// 旧版用 egui 的隐式布局（`Ui` 游标、`allocate_ui_with_layout`、`painter.galley`）。
+// 这里改为显式纵向游标 + 绘制指令列表：同一份布局同时供生产 GDI 渲染与测试记录器。
+// 字号、颜色、文案、四段间距（16 / 14 / 8 / 38）与所有裁定都沿用旧版 `src/ui.rs`。
+
+/// 横向控件间隙（原 egui 默认 `item_spacing.x`）。
+const ITEM_SPACING_X: f32 = 8.0;
+
+/// 一行的命中矩形（窗口局部 / 面板逻辑点）。ticket 04/05 的点击与改名前瞻使用。
+#[derive(Debug, Clone)]
+struct RowHit {
+    session_id: String,
+    rect: Rect,
+}
+
+/// 一帧的布局产物。
+#[derive(Debug, Clone)]
+struct FrameResult {
+    ops: Vec<DrawOp>,
+    fit: PanelFit,
+    rows: Vec<RowHit>,
+}
+
+fn push_text(
+    ops: &mut Vec<DrawOp>,
+    pos: Pos2,
+    text: &str,
+    size: f32,
+    family: Family,
+    color: Color32,
+    width: f32,
+) {
+    if text.is_empty() {
+        return;
+    }
+    ops.push(DrawOp::Text {
+        pos,
+        text: text.to_owned(),
+        size,
+        family,
+        color,
+        width,
+    });
+}
+
+fn rule_op(ops: &mut Vec<DrawOp>, left: f32, right: f32, y: f32) {
+    ops.push(DrawOp::Line {
+        from: Pos2::new(left, y),
+        to: Pos2::new(right, y),
+        width: RULE_WIDTH,
+        color: RULE_COLOR,
+    });
+}
+
+fn section_band_ops(
+    te: &TextEngine,
+    ops: &mut Vec<DrawOp>,
+    left: f32,
+    right: f32,
+    y: f32,
+    label: &str,
+) {
+    ops.push(DrawOp::Rect {
+        rect: Rect::from_min_size(Pos2::new(left, y), Vec2::new(right - left, SECTION_BAND_H)),
+        radius: 0.0,
+        color: SECTION_BAND_FILL,
+    });
+    let w = te.measure(label, SECTION_SIZE, Family::Proportional);
+    let h = te.height(SECTION_SIZE, Family::Proportional);
+    let pos = Pos2::new(left + SECTION_BAND_PAD, y + (SECTION_BAND_H - h) / 2.0);
+    // egui 没有字重：粗体靠同一段文字向右 0.4pt 重绘一次模拟（旧版裁定）。
+    push_text(ops, pos, label, SECTION_SIZE, Family::Proportional, SECTION_BAND_TEXT, w);
+    push_text(
+        ops,
+        Pos2::new(pos.x + 0.4, pos.y),
+        label,
+        SECTION_SIZE,
+        Family::Proportional,
+        SECTION_BAND_TEXT,
+        w,
+    );
+}
+
+fn header_text(rows: &[view::Row], ledger: &usage::LedgerView, first_scan_done: bool) -> String {
+    let hermes_count = rows
+        .iter()
+        .filter(|r| r.source == view::Source::Hermes)
+        .count();
+    let dsh_count = rows
+        .iter()
+        .filter(|r| r.source == view::Source::Dsh)
+        .count();
+    let claude_count = rows.len() - dsh_count - hermes_count;
+    let mut header = if dsh_count + hermes_count > 0 {
+        "● 会话".to_owned()
+    } else {
+        "● claude 会话".to_owned()
+    };
+    if first_scan_done {
+        if dsh_count + hermes_count > 0 {
+            let mut parts: Vec<String> = Vec::new();
+            if hermes_count > 0 {
+                parts.push(format!("hermes {hermes_count}"));
+            }
+            if claude_count > 0 {
+                parts.push(format!("claude {claude_count}"));
+            }
+            if dsh_count > 0 {
+                parts.push(format!("dsh {dsh_count}"));
+            }
+            header.push_str(&format!(" · {} 个（{}）", rows.len(), parts.join(" · ")));
+        } else {
+            header.push_str(&format!(" · {} 个", rows.len()));
+        }
+    }
+    if ledger.day().is_some() && claude_count > 0 {
+        header.push_str(&format!(" · 全部 {}", usage::fmt_tokens(ledger.total)));
+    }
+    header
+}
+
+/// 把一段文字贴到**内容右缘**，从右往左排（旧 `paint_right`）：返回（新偏移、文字框）。
+fn paint_right(
+    te: &TextEngine,
+    ops: &mut Vec<DrawOp>,
+    right_edge: f32,
+    text: &str,
+    size: f32,
+    color: Color32,
+    row_top: f32,
+    row_height: f32,
+    right_offset: f32,
+) -> (f32, Rect) {
+    let w = te.measure(text, size, Family::Proportional);
+    let h = te.height(size, Family::Proportional);
+    let pos = Pos2::new(right_edge - right_offset - w, row_top + (row_height - h) / 2.0);
+    push_text(ops, pos, text, size, Family::Proportional, color, w);
+    (w + ITEM_SPACING_X, Rect::from_min_size(pos, Vec2::new(w, h)))
+}
+
+/// 会名这一格能用多少宽度（旧 `name_budget`）：扣色块、状态词、计时与 3 个间隙。
+fn name_budget(te: &TextEngine, row: &view::Row, content_width: f32) -> f32 {
+    let fixed = BAR_WIDTH
+        + te.measure(state_text(row).0, STATE_SIZE, Family::Proportional)
+        + te.measure(&fmt_elapsed(row.elapsed_secs), STATE_SIZE, Family::Proportional)
+        + 3.0 * ITEM_SPACING_X;
+    content_width - fixed - WIDTH_RESERVE
+}
+
+/// 这一行实际要画的会名（放不下按字符截断加 `…`；额度按会名实际字体量）。
+fn row_name(te: &TextEngine, row: &view::Row, content_width: f32) -> String {
+    let budget = name_budget(te, row, content_width);
+    if !budget.is_finite() {
+        return row.name.clone();
+    }
+    truncate_to_width(&row.name, budget, |s| te.measure(s, NAME_SIZE, Family::Text))
+}
+
+/// 第二行右段文字：子代理 / 后台 / 两者并存时按宽度退让（旧 `running_label`）。
+fn running_label(
+    te: &TextEngine,
+    row: &view::Row,
+    content_right: f32,
+    left_widget_right: f32,
+) -> Option<String> {
+    match (row.subagent_count, row.bg_task_count) {
+        (0, 0) => None,
+        (agents, 0) => Some(fmt_subagents(agents)),
+        (0, bg) => Some(fmt_background(bg)),
+        (agents, bg) => {
+            let both = fmt_agents_and_background(agents, bg);
+            let room = content_right - left_widget_right - ITEM_SPACING_X;
+            if te.measure(&both, CONTEXT_SIZE, Family::Proportional) <= room {
+                Some(both)
+            } else {
+                Some(fmt_background(bg))
+            }
+        }
+    }
+}
+
+/// 子代理直角折线（旧 `draw_subagent_link`）：端点全部从两块文字框推出。
+fn subagent_link_ops(ops: &mut Vec<DrawOp>, state_rect: Rect, sub_rect: Rect, color: Color32) {
+    const GAP: f32 = 2.0;
+    let x = state_rect.center().x;
+    let y_top = state_rect.bottom() + GAP;
+    let y_mid = sub_rect.center().y;
+    let x_end = sub_rect.left() - GAP;
+    let line = |from: Pos2, to: Pos2| DrawOp::Line {
+        from,
+        to,
+        width: 1.0,
+        color,
+    };
+    if x_end > x {
+        if y_mid > y_top {
+            ops.push(line(Pos2::new(x, y_top), Pos2::new(x, y_mid)));
+        }
+        ops.push(line(Pos2::new(x, y_mid), Pos2::new(x_end, y_mid)));
+    } else {
+        let y_bottom = sub_rect.top() - GAP;
+        if y_bottom > y_top {
+            ops.push(line(Pos2::new(x, y_top), Pos2::new(x, y_bottom)));
+        }
+    }
+}
+
+struct RowDrawOut {
+    y_after: f32,
+    rename_action: Option<RenameAction>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_row_layout(
+    te: &TextEngine,
+    ops: &mut Vec<DrawOp>,
+    content_left: f32,
+    content_right: f32,
+    content_width: f32,
+    y: f32,
+    row: &view::Row,
+    ledger: &usage::LedgerView,
+    bar_color: Color32,
+    cfg: &config::Config,
+    next_section: Option<&str>,
+    renaming: Option<&RenameState>,
+) -> RowDrawOut {
+    let name_row_h = te
+        .height(NAME_SIZE, Family::Text)
+        .max(te.height(NAME_SIZE, Family::Proportional))
+        .max(te.height(STATE_SIZE, Family::Proportional));
+    let ctx_row_h = te
+        .height(CONTEXT_SIZE, Family::Proportional)
+        .max(te.height(TOKENS_SIZE, Family::Proportional));
+    let top = y;
+
+    // 行首色块（8×20，垂直居中于第一行）
+    ops.push(DrawOp::Rect {
+        rect: Rect::from_center_size(
+            Pos2::new(content_left + BAR_WIDTH / 2.0, top + name_row_h / 2.0),
+            Vec2::new(BAR_WIDTH, BAR_HEIGHT),
+        ),
+        radius: BAR_ROUNDING,
+        color: bar_color,
+    });
+
+    // 会名（改名中显示编辑缓冲里的文字）
+    let display_name = match renaming {
+        Some(state) => state.buffer.clone(),
+        None => row_name(te, row, content_width),
+    };
+    let name_h = te.height(NAME_SIZE, Family::Text);
+    let name_w = te.measure(&display_name, NAME_SIZE, Family::Text);
+    push_text(
+        ops,
+        Pos2::new(
+            content_left + BAR_WIDTH + ITEM_SPACING_X,
+            top + (name_row_h - name_h) / 2.0,
+        ),
+        &display_name,
+        NAME_SIZE,
+        Family::Text,
+        TEXT_COLOR,
+        name_w,
+    );
+
+    // 右组：计时在最右，状态词在它左边
+    let (label, color) = state_text(row);
+    let (off, _timer_rect) = paint_right(
+        te,
+        ops,
+        content_right,
+        &fmt_elapsed(row.elapsed_secs),
+        STATE_SIZE,
+        TEXT_COLOR,
+        top,
+        name_row_h,
+        0.0,
+    );
+    let (_, state_rect) = paint_right(
+        te,
+        ops,
+        content_right,
+        label,
+        STATE_SIZE,
+        color,
+        top,
+        name_row_h,
+        off,
+    );
+
+    // 第二行
+    let ctx_top = top + name_row_h + ROW_LINE_GAP;
+    let ctx_h = te.height(CONTEXT_SIZE, Family::Proportional);
+    let ctx_text = fmt_context(row.context_pct);
+    let ctx_w = te.measure(&ctx_text, CONTEXT_SIZE, Family::Proportional);
+    push_text(
+        ops,
+        Pos2::new(content_left, ctx_top + (ctx_row_h - ctx_h) / 2.0),
+        &ctx_text,
+        CONTEXT_SIZE,
+        Family::Proportional,
+        context_color(row.context_pct, cfg),
+        ctx_w,
+    );
+    let mut left_widget_right = content_left + ctx_w;
+
+    if row.source == view::Source::Claude {
+        let tokens = ledger.session_tokens(&row.session_id);
+        let tokens_text = usage::fmt_tokens(tokens);
+        let tok_w = te.measure(&tokens_text, TOKENS_SIZE, Family::Proportional);
+        let tok_h = te.height(TOKENS_SIZE, Family::Proportional);
+        let tok_x = left_widget_right + ITEM_SPACING_X;
+        push_text(
+            ops,
+            Pos2::new(tok_x, ctx_top + (ctx_row_h - tok_h) / 2.0),
+            &tokens_text,
+            TOKENS_SIZE,
+            Family::Proportional,
+            TOKENS_COLOR,
+            tok_w,
+        );
+        left_widget_right = tok_x + tok_w;
+    }
+
+    let sub_rect = running_label(te, row, content_right, left_widget_right).map(|text| {
+        paint_right(
+            te,
+            ops,
+            content_right,
+            &text,
+            CONTEXT_SIZE,
+            TEXT_COLOR,
+            ctx_top,
+            ctx_row_h,
+            0.0,
+        )
+        .1
+    });
+
+    if let Some(sub_rect) = sub_rect {
+        subagent_link_ops(ops, state_rect, sub_rect, color);
+    }
+
+    let mut y_after = ctx_top + ctx_row_h + ROW_BOTTOM_GAP;
+    match next_section {
+        Some(label) => {
+            y_after += SECTION_BAND_TOP_GAP;
+            section_band_ops(te, ops, content_left, content_right, y_after, label);
+            y_after += SECTION_BAND_H + SECTION_BAND_BOTTOM_GAP;
+        }
+        None => {
+            rule_op(ops, content_left, content_right, y_after);
+            y_after += EXTRA_ROW_GAP;
+        }
+    }
+    RowDrawOut {
+        y_after,
+        rename_action: None,
+    }
+}
+
+/// 面板版面：生成一帧的全部绘制指令与自动贴合所需的量测值。
+///
+/// `size` 是面板的**逻辑点**尺寸；坐标原点为面板左上角。
+fn layout_panel(
+    te: &TextEngine,
+    rows: &[view::Row],
+    ledger: &usage::LedgerView,
+    first_scan_done: bool,
+    cfg: &config::Config,
+    renaming: Option<&RenameState>,
+    size: Vec2,
+) -> FrameResult {
+    let mut ops: Vec<DrawOp> = Vec::new();
+    let left = INNER_MARGIN as f32;
+    let right = size.x - INNER_MARGIN as f32;
+    let content_top = INNER_MARGIN as f32;
+    let content_bottom = size.y - INNER_MARGIN as f32;
+    let content_width = (right - left).max(0.0);
+    let mut y = content_top;
+
+    // 顶栏
+    let header = header_text(rows, ledger, first_scan_done);
+    let header_w = te.measure(&header, HEADER_SIZE, Family::Text);
+    push_text(
+        &mut ops,
+        Pos2::new(left, y),
+        &header,
+        HEADER_SIZE,
+        Family::Text,
+        TEXT_COLOR,
+        header_w,
+    );
+    y += te.height(HEADER_SIZE, Family::Text);
+    rule_op(&mut ops, left, right, y);
+    y += HEADER_GAP;
+
+    let bands = view::section_count(rows) > 0;
+    if bands {
+        if let Some(first) = rows.first() {
+            section_band_ops(te, &mut ops, left, right, y, first.source.label());
+            y += SECTION_BAND_H + SECTION_BAND_BOTTOM_GAP;
+        }
+    }
+
+    let header_h = y - content_top;
+    let one_row_h = te
+        .height(NAME_SIZE, Family::Text)
+        .max(te.height(NAME_SIZE, Family::Proportional))
+        .max(te.height(STATE_SIZE, Family::Proportional))
+        + ROW_LINE_GAP
+        + te.height(CONTEXT_SIZE, Family::Proportional);
+    let row_advance = one_row_h + ROW_BOTTOM_GAP + EXTRA_ROW_GAP;
+    let mut fit = PanelFit {
+        header_h,
+        row_h: one_row_h,
+        row_advance,
+        empty_h: te.height(STATE_SIZE, Family::Proportional),
+        available_h: size.y - 2.0 * INNER_MARGIN as f32,
+        double_clicked: None,
+        rename_action: None,
+    };
+
+    if rows.is_empty() {
+        if first_scan_done {
+            let text = "没有活跃会话";
+            let w = te.measure(text, STATE_SIZE, Family::Proportional);
+            push_text(
+                &mut ops,
+                Pos2::new(left, y),
+                text,
+                STATE_SIZE,
+                Family::Proportional,
+                Color32::from_rgb(0x6a, 0x6a, 0x6a),
+                w,
+            );
+        }
+        return FrameResult {
+            ops,
+            fit,
+            rows: Vec::new(),
+        };
+    }
+
+    let start_y = y;
+    let bottom = content_bottom;
+    let visible_fit = if bottom - start_y < one_row_h {
+        0
+    } else {
+        (((bottom - start_y - one_row_h) / row_advance).floor() + 1.0) as usize
+    };
+    let colors = colors_for_display(rows, &assign_colors(rows), visible_fit);
+    let mut hits: Vec<RowHit> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        if y + one_row_h > bottom {
+            break;
+        }
+        let boundary_label = (bands
+            && i + 1 < rows.len()
+            && i + 1 < visible_fit
+            && rows[i + 1].source != row.source)
+            .then(|| rows[i + 1].source.label());
+        let row_top = y;
+        let row_rename = renaming.filter(|state| state.session_id == row.session_id);
+        let out = draw_row_layout(
+            te,
+            &mut ops,
+            left,
+            right,
+            content_width,
+            row_top,
+            row,
+            ledger,
+            colors
+                .get(i)
+                .copied()
+                .unwrap_or_else(|| hash_color(&row.session_id)),
+            cfg,
+            boundary_label,
+            row_rename,
+        );
+        if out.rename_action.is_some() {
+            fit.rename_action = out.rename_action;
+        }
+        hits.push(RowHit {
+            session_id: row.session_id.clone(),
+            rect: Rect::from_min_max(Pos2::new(left, row_top), Pos2::new(right, out.y_after)),
+        });
+        y = out.y_after;
+    }
+
+    FrameResult {
+        ops,
+        fit,
+        rows: hits,
+    }
 }
 
 
@@ -2912,5 +3463,879 @@ mod tests {
         let geo = drag_geo(pos2(160.0, 180.0), vec2(30.0, 12.0), outer, &desk).expect("应算出几何");
         assert_eq!(geo.pos, pos2(30.0, 12.0), "中间按下应当把窗口整体搬走 (30,12)");
         assert!(geo.inner.is_none(), "移动不该动尺寸（有尺寸就说明被当成缩放了）");
+    }
+
+
+    // ---- ticket 02：显示列表与 GDI 绘制的判据测试 -----------------------------
+
+    fn test_engine() -> TextEngine {
+        let face = pick_font(&font_candidates())
+            .and_then(|(path, _)| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(paint::face_for_font_file)
+                    .map(|f| f.to_string())
+            });
+        TextEngine::new(face.as_deref(), 1.0)
+    }
+
+    fn run_frame_full(
+        rows: &[view::Row],
+        width: f32,
+        height: f32,
+        ledger: &usage::LedgerView,
+        first_scan_done: bool,
+        cfg: &config::Config,
+        renaming: Option<&RenameState>,
+    ) -> FrameResult {
+        let te = test_engine();
+        layout_panel(
+            &te,
+            rows,
+            ledger,
+            first_scan_done,
+            cfg,
+            renaming,
+            Vec2::new(width, height),
+        )
+    }
+
+    fn run_ops(rows: &[view::Row]) -> FrameResult {
+        run_frame_full(
+            rows,
+            360.0,
+            260.0,
+            &usage::LedgerView::default(),
+            true,
+            &config::Config::default(),
+            None,
+        )
+    }
+
+    fn run_ops_sized(
+        rows: &[view::Row],
+        width: f32,
+        height: f32,
+        cfg: &config::Config,
+    ) -> FrameResult {
+        run_frame_full(
+            rows,
+            width,
+            height,
+            &usage::LedgerView::default(),
+            true,
+            cfg,
+            None,
+        )
+    }
+
+    fn run_at(rows: &[view::Row], width: f32) -> FrameResult {
+        run_ops_sized(rows, width, 260.0, &config::Config::default())
+    }
+
+    fn drawn_texts(frame: &FrameResult) -> Vec<(String, Pos2, f32)> {
+        frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Text {
+                    pos, text, width, ..
+                } => Some((text.clone(), *pos, *width)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn painted_texts(frame: &FrameResult) -> String {
+        drawn_texts(frame)
+            .into_iter()
+            .map(|(t, _, _)| t)
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    fn text_rect_of(frame: &FrameResult, needle: &str) -> Rect {
+        frame
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::Text {
+                    pos,
+                    text,
+                    size,
+                    family,
+                    width,
+                    ..
+                } if text == needle => Some(paint::text_rect(*pos, *width, *size, *family)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("没画出文字 {needle:?}"))
+    }
+
+    fn x_span(texts: &[(String, Pos2, f32)], needle: &str) -> (f32, f32) {
+        texts
+            .iter()
+            .find(|(t, _, _)| t == needle)
+            .map(|(_, p, w)| (p.x, p.x + w))
+            .unwrap_or_else(|| panic!("这一帧里没有画出 {needle:?}"))
+    }
+
+    fn horizontal_rule_ys(frame: &FrameResult) -> Vec<f32> {
+        frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Line {
+                    from, to, color, ..
+                } if (from.y - to.y).abs() < 0.01
+                    && *color == RULE_COLOR
+                    && (to.x - from.x).abs() > 50.0 =>
+                {
+                    Some(from.y)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn band_rects(frame: &FrameResult) -> usize {
+        frame
+            .ops
+            .iter()
+            .filter(|op| {
+                matches!(op, DrawOp::Rect { color, .. } if *color == SECTION_BAND_FILL)
+            })
+            .count()
+    }
+
+    fn inner_right(width: f32) -> f32 {
+        width - INNER_MARGIN as f32
+    }
+
+    fn ledger_with(session: &str, n: u64) -> usage::Ledger {
+        let mut l = usage::Ledger::for_day(chrono::Local::now().date_naive());
+        let raw = serde_json::json!({
+            "type": "assistant",
+            "timestamp": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "uuid": format!("u-{session}-{n}"),
+            "cwd": "D:/p/proj",
+            "message": { "usage": { "cache_read_input_tokens": n } }
+        })
+        .to_string();
+        let line = usage::parse_usage_line(&raw).expect("夹具必须是合法 JSON 行");
+        assert!(l.add(session, &line), "夹具必须真的被计入");
+        l
+    }
+
+    #[test]
+    fn a_row_draws_name_state_timer_and_always_the_context_line() {
+        let frame = run_ops(&[row("样例项目", State::Waiting, 72)]);
+        let text = painted_texts(&frame);
+        let has = |s: &str| text.contains(s);
+        assert!(has("样例项目"), "会名必须画出来：{text}");
+        assert!(has("等待确认"), "状态词必须画出来：{text}");
+        assert!(has("01:12"), "计时必须画出来：{text}");
+        assert!(has("claude 会话 · 1 个"), "顶栏必须保留：{text}");
+        assert!(has("上下文 36%"), "上下文占比必须始终画出来：{text}");
+        for gone in [
+            "Bash · cargo test",
+            "第 12 步",
+            "任务 0/0",
+            "已修复排版，共 12 处",
+            "子代理",
+        ] {
+            assert!(!has(gone), "{gone:?} 不该出现在界面上：{text}");
+        }
+    }
+
+    #[test]
+    fn the_header_and_every_visible_latin_word_are_lowercase() {
+        let text = painted_texts(&run_ops(&[row("样例项目", State::Waiting, 72)]));
+        let upper: Vec<char> = text.chars().filter(|c| c.is_ascii_uppercase()).collect();
+        assert!(upper.is_empty(), "画出来的文字里出现大写拉丁字母 {upper:?}：{text}");
+        assert!(text.contains("● claude 会话"), "{text}");
+    }
+
+    #[test]
+    fn four_sessions_all_fit_at_the_default_size() {
+        let rows: Vec<view::Row> = (0..4)
+            .map(|i| {
+                let mut r = row(&format!("会话{i}"), State::Done, 10 * (i + 1));
+                r.session_id = format!("s{i}");
+                r.context_pct = Some(0.1 * (i + 1) as f32);
+                r
+            })
+            .collect();
+        let frame = run_ops_sized(
+            &rows,
+            DEFAULT_INNER_W,
+            DEFAULT_INNER_H,
+            &config::Config::default(),
+        );
+        let texts = drawn_texts(&frame);
+        for i in 0..4 {
+            assert!(
+                texts.iter().any(|(t, _, _)| *t == format!("会话{i}")),
+                "第 {} 条会话没画出来：{:?}",
+                i + 1,
+                texts.iter().map(|(t, _, _)| t.as_str()).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn the_four_vertical_gaps_are_the_ruled_ones() {
+        let mut second = row("BBB", State::Done, 20);
+        second.session_id = "s2".into();
+        second.context_pct = Some(0.41);
+        let rows = vec![row("AAA", State::Done, 10), second];
+        let frame = run_at(&rows, 320.0);
+        let rules = horizontal_rule_ys(&frame);
+        assert_eq!(rules.len(), 3, "顶栏下 + 每个会话各一条：{rules:?}");
+        let header = text_rect_of(&frame, "● claude 会话 · 2 个");
+        let gap_header = text_rect_of(&frame, "AAA").top() - rules[0];
+        assert!((gap_header - 16.0).abs() < 0.01, "顶栏→第一条会话应为 16pt，实测 {gap_header}");
+        assert!(
+            (rules[0] - header.bottom()).abs() < 0.01,
+            "分隔线应该紧贴顶栏（0pt），实测 {}",
+            rules[0] - header.bottom()
+        );
+        for (i, (name, ctx_text, rule_y)) in [("AAA", "上下文 36%", rules[1]), ("BBB", "上下文 41%", rules[2])]
+            .into_iter()
+            .enumerate()
+        {
+            let name_rect = text_rect_of(&frame, name);
+            let ctx = text_rect_of(&frame, ctx_text);
+            let gap_line = ctx.top() - name_rect.bottom();
+            let gap_bottom = rule_y - ctx.bottom();
+            assert!((gap_line - 14.0).abs() < 0.01, "第 {i} 个会话：第一行→第二行应为 14pt，实测 {gap_line}");
+            assert!((gap_bottom - 8.0).abs() < 0.01, "第 {i} 个会话：第二行→分隔线应为 8pt，实测 {gap_bottom}");
+            assert!(gap_line > gap_bottom);
+        }
+
+        let mut dsh_row = row("DDD", State::Done, 30);
+        dsh_row.session_id = "s3".into();
+        dsh_row.source = view::Source::Dsh;
+        let banded = run_ops_sized(
+            &[row("AAA", State::Done, 10), dsh_row],
+            320.0,
+            420.0,
+            &config::Config::default(),
+        );
+        let top_rule = horizontal_rule_ys(&banded)[0];
+        let first_top = text_rect_of(&banded, "AAA").top();
+        let gap_banded = first_top - top_rule;
+        assert!((gap_banded - 48.0).abs() < 0.01, "两个来源都在时顶栏→第一条会话应为 48pt，实测 {gap_banded}");
+    }
+
+    #[test]
+    fn rows_are_spaced_twice_as_far_apart_as_before() {
+        let mut second = row("BBB", State::Done, 20);
+        second.session_id = "s2".into();
+        let frame = run_at(&[row("AAA", State::Done, 10), second], 320.0);
+        let texts = drawn_texts(&frame);
+        let y_of = |needle: &str| {
+            texts
+                .iter()
+                .find(|(t, _, _)| t == needle)
+                .map(|(_, p, _)| p.y)
+                .unwrap_or_else(|| panic!("没画出 {needle:?}"))
+        };
+        let gap = y_of("BBB") - y_of("上下文 36%");
+        assert!((gap - 58.0).abs() < 0.01, "会话间距应为 58pt，实测 {gap}");
+    }
+
+    #[test]
+    fn the_state_word_and_timer_are_flush_with_the_right_edge() {
+        for w in [200.0_f32, 220.0, 320.0, 520.0] {
+            let mut r = row("示例方法论系统", State::Working, 125);
+            r.subagent_count = 12;
+            let texts = drawn_texts(&run_at(&[r], w));
+            let lim = inner_right(w);
+            for needle in ["02:05", "子代理 12"] {
+                let (_, right) = x_span(&texts, needle);
+                assert!(
+                    (right - lim).abs() < 0.01,
+                    "窗口宽 {w}：{needle:?} 的右缘 {right} 必须正好落在内容右界 {lim} 上"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_right_group_shares_the_left_groups_center_line() {
+        let mut r = row("x", State::Working, 125);
+        r.subagent_count = 12;
+        let frame = run_at(&[r], 320.0);
+        let name = text_rect_of(&frame, "x");
+        let state = text_rect_of(&frame, "工作中");
+        let timer = text_rect_of(&frame, "02:05");
+        for (needle, rect) in [("工作中", state), ("02:05", timer)] {
+            assert!(
+                (rect.center().y - name.center().y).abs() < 0.01,
+                "第一行：{needle:?} 中心 y {} 与会名 {} 不共线",
+                rect.center().y,
+                name.center().y
+            );
+        }
+        let ctx = text_rect_of(&frame, "上下文 36%");
+        let sub = text_rect_of(&frame, "子代理 12");
+        assert!(
+            (sub.center().y - ctx.center().y).abs() < 0.01,
+            "第二行：子代理中心 {} 与上下文 {} 不共线",
+            sub.center().y,
+            ctx.center().y
+        );
+    }
+
+    fn name_text_of(frame: &FrameResult, prefix: char) -> String {
+        drawn_texts(frame)
+            .into_iter()
+            .find(|(t, _, _)| t.starts_with(prefix) || t == "…")
+            .map(|(t, _, _)| t)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn the_minimum_width_table_holds() {
+        for (width, expected) in [(170.0, ""), (190.0, "…"), (200.0, "示…"), (220.0, "示例…")] {
+            let mut r = row("示例方法论系统", State::Waiting, 3599);
+            r.subagent_count = 12;
+            let frame = run_at(&[r], width);
+            let drawn = name_text_of(&frame, '示');
+            assert_eq!(drawn, expected, "窗宽 {width}：会名应退化成 {expected:?}，实测 {drawn:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_timer_does_not_steal_the_second_name_character() {
+        let mut first_ok: Option<f32> = None;
+        let mut w = 200.0_f32;
+        while w <= 260.0 {
+            let mut r = row("示例方法论系统", State::Waiting, 3599 + 360_000); // H:MM 6 字符档
+            r.subagent_count = 12;
+            let frame = run_at(&[r], w);
+            let drawn = name_text_of(&frame, '示');
+            if drawn.chars().count() >= 2 && drawn.starts_with("示例") {
+                first_ok = Some(w);
+                break;
+            }
+            w += 0.5;
+        }
+        let first_ok = first_ok.expect("260pt 内应当能显示两个字");
+        assert!(
+            first_ok >= MIN_INNER_WIDTH - 0.01,
+            "最小宽度 {MIN_INNER_WIDTH} 之下不该能显示两个字（实测第一个够宽是 {first_ok}）"
+        );
+        assert_eq!(
+            first_ok, MIN_INNER_WIDTH,
+            "MIN_INNER_WIDTH 必须是长计时下第一个给得出两个字会名的宽度"
+        );
+    }
+
+    #[test]
+    fn a_long_name_is_ellipsized_and_the_timer_stays_inside_the_panel() {
+        let r = row("这是一个非常非常长的会话标题会被截断而且还要更长更长更长更长更长更长", State::Working, 125);
+        for w in [220.0_f32, 320.0, 520.0] {
+            let frame = run_at(&[r.clone()], w);
+            let texts = drawn_texts(&frame);
+            let drawn = texts
+                .iter()
+                .find(|(t, _, _)| t.starts_with("这是"))
+                .unwrap_or_else(|| panic!("会名没画出来"));
+            assert!(drawn.0.ends_with('…'), "长名必须截断加省略号，实测 {:?}", drawn.0);
+            let (_, right) = x_span(&texts, "02:05");
+            assert!(right <= inner_right(w) + 0.01, "计时越出面板右界：{right} > {}", inner_right(w));
+        }
+    }
+
+    #[test]
+    fn widening_the_window_lets_more_of_the_name_show() {
+        let r = row("这是一个非常非常长的会话标题会被截断而且还要更长更长更长更长更长更长", State::Working, 125);
+        let narrow = drawn_texts(&run_at(&[r.clone()], 220.0));
+        let wide = drawn_texts(&run_at(&[r], 360.0));
+        let name_of = |texts: &[(String, Pos2, f32)]| {
+            texts
+                .iter()
+                .find(|(t, _, _)| t.starts_with("这是"))
+                .map(|(t, _, _)| t.chars().count())
+                .expect("会名没画出来")
+        };
+        assert!(name_of(&wide) > name_of(&narrow), "拉宽窗口后应显示更多会名字符");
+    }
+
+    #[test]
+    fn a_long_name_never_runs_into_the_right_group_even_at_the_minimum_width() {
+        let cases = [
+            ("计算机基础学习国内视频资源替换", State::Working, false),
+            ("abcdefghijklmnopqrstuvwxyz", State::Done, true),
+            ("abcdefghijklmnopqrstuvwxyz", State::Idle, true),
+            ("计算机基础学习国内视频资源替换", State::Error, true),
+        ];
+        for (name, state, host_gone) in cases {
+            for width in [MIN_INNER_WIDTH, 320.0] {
+                let mut r = row(name, state, 3599);
+                r.host_gone = host_gone;
+                r.subagent_count = 12;
+                let (label, _) = state_text(&r);
+                let prefix: String = name.chars().take(3).collect();
+                let texts = drawn_texts(&run_at(&[r], width));
+                let drawn = texts
+                    .iter()
+                    .find(|(t, _, _)| t.starts_with(&prefix))
+                    .unwrap_or_else(|| panic!("{name:?} 的会名没画出来"))
+                    .clone();
+                let (label_l, _) = x_span(&texts, label);
+                let name_r = drawn.1.x + drawn.2;
+                assert!(
+                    name_r <= label_l + 0.01,
+                    "窗宽 {width} · {state:?} · gone={host_gone}：会名右缘 {name_r} 压到 {label:?} 左缘 {label_l}"
+                );
+                assert!(drawn.0.ends_with('…'), "长会名必须加省略号：{:?}", drawn.0);
+            }
+        }
+    }
+
+    #[test]
+    fn context_percentage_colours_follow_the_configured_thresholds() {
+        let cfg = config::Config::default(); // warn 50 / danger 75
+        for (pct, want) in [
+            (0.49_f32, TEXT_COLOR),
+            (0.50, state_color(State::Waiting)),
+            (0.74, state_color(State::Waiting)),
+            (0.75, state_color(State::Error)),
+            (0.9, state_color(State::Error)),
+        ] {
+            let mut r = row("x", State::Working, 10);
+            r.context_pct = Some(pct);
+            let frame = run_at(&[r], 320.0);
+            let op = frame
+                .ops
+                .iter()
+                .find_map(|op| match op {
+                    DrawOp::Text { text, color, .. } if text.starts_with("上下文") => Some((text.clone(), *color)),
+                    _ => None,
+                })
+                .expect("必须画出上下文占比");
+            assert!(op.0.contains(&format!("{:.0}%", pct * 100.0)), "文案：{}", op.0);
+            assert_eq!(op.1, want, "上下文 {pct} 的颜色不对");
+        }
+    }
+
+    #[test]
+    fn the_context_text_covers_unknown_and_empty_list_cases() {
+        let mut r = row("x", State::Working, 10);
+        r.context_pct = None;
+        let frame = run_at(&[r], 320.0);
+        assert!(painted_texts(&frame).contains("上下文 --"), "读不到占比必须显示 --");
+        let empty = run_ops(&[]);
+        assert!(painted_texts(&empty).contains("没有活跃会话"));
+        let before = run_frame_full(&[], 360.0, 260.0, &usage::LedgerView::default(), false, &config::Config::default(), None);
+        let text = painted_texts(&before);
+        assert!(!text.contains("没有活跃会话"), "首扫前不许说没有活跃会话：{text}");
+        assert!(!text.contains("0 个"), "首扫前不许说 0 个：{text}");
+        assert!(text.contains("● claude 会话"));
+    }
+
+    #[test]
+    fn a_running_subagent_is_shown_on_the_context_line_and_none_means_no_badge() {
+        let mut r = row("样例项目", State::Working, 72);
+        r.subagent_count = 3;
+        let frame = run_at(&[r], 320.0);
+        let texts = drawn_texts(&frame);
+        let text = painted_texts(&frame);
+        assert!(text.contains("子代理 3"), "{text}");
+        let ctx_pos = texts.iter().find(|(t, _, _)| t.starts_with("上下文")).unwrap().1;
+        let sub_pos = texts.iter().find(|(t, _, _)| t.starts_with("子代理")).unwrap().1;
+        assert!((sub_pos.y - ctx_pos.y).abs() < 0.5, "子代理必须与上下文同一行");
+        assert!(sub_pos.x >= ctx_pos.x);
+
+        let plain = run_ops(&[row("样例项目", State::Working, 72)]);
+        assert!(!painted_texts(&plain).contains("子代理"), "没有子代理不画这一段");
+        // 无子代理时不得出现折线：只有顶栏下与行尾两条水平分隔线
+        assert_eq!(horizontal_rule_ys(&plain).len(), 2);
+        let link_lines = plain
+            .ops
+            .iter()
+            .filter(|op| matches!(op, DrawOp::Line { color, .. } if *color != RULE_COLOR))
+            .count();
+        assert_eq!(link_lines, 0, "无子代理不该画折线");
+    }
+
+    #[test]
+    fn a_subagent_gets_a_right_angle_link_to_its_state_word() {
+        let mut r = row("样例项目", State::Working, 72);
+        r.subagent_count = 2;
+        let frame = run_at(&[r], 320.0);
+        let state = text_rect_of(&frame, "工作中");
+        let sub = text_rect_of(&frame, "子代理 2");
+        let color = state_color(State::Working);
+        let links: Vec<(Pos2, Pos2)> = frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Line { from, to, color: c, .. } if *c == color => Some((*from, *to)),
+                _ => None,
+            })
+            .collect();
+        assert!(!links.is_empty(), "有子代理必须画折线");
+        let x = state.center().x;
+        let y_top = state.bottom() + 2.0;
+        let y_mid = sub.center().y;
+        let x_end = sub.left() - 2.0;
+        let vertical = links
+            .iter()
+            .find(|(a, b)| (a.x - x).abs() < 0.01 && (b.x - x).abs() < 0.01)
+            .unwrap_or_else(|| panic!("缺少竖段 x={x}: {links:?}"));
+        assert!((vertical.0.y.min(vertical.1.y) - y_top).abs() < 0.01);
+        assert!((vertical.0.y.max(vertical.1.y) - y_mid).abs() < 0.01);
+        let horizontal = links
+            .iter()
+            .find(|(a, b)| (a.y - y_mid).abs() < 0.01 && (b.y - y_mid).abs() < 0.01)
+            .unwrap_or_else(|| panic!("缺少横段 y={y_mid}: {links:?}"));
+        let right_end = horizontal.0.x.max(horizontal.1.x);
+        assert!((right_end - x_end).abs() < 0.01, "横段右端 {right_end} 应落在徽标左缘外 2pt（{x_end}）");
+    }
+
+    #[test]
+    fn the_link_never_crosses_the_badge_text_when_both_badges_are_shown() {
+        // 窄窗 + 两枚徽标并存：徽标左缘越过状态词中点时只能画竖段，且止于徽标上缘外 2pt
+        let mut r = row("示例方法论系统", State::Working, 3599);
+        r.subagent_count = 12;
+        r.bg_task_count = 12;
+        let frame = run_at(&[r], 222.0);
+        let state = text_rect_of(&frame, "工作中");
+        let texts = drawn_texts(&frame);
+        let sub_text = texts
+            .iter()
+            .find(|(t, _, _)| t.starts_with("后台") || t.starts_with("子代理"))
+            .expect("必须有右边徽标")
+            .clone();
+        let sub_rect = frame
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::Text { pos, text, size, family, width, .. } if *text == sub_text.0 => {
+                    Some(paint::text_rect(*pos, *width, *size, *family))
+                }
+                _ => None,
+            })
+            .unwrap();
+        let color = state_color(State::Working);
+        let links: Vec<(Pos2, Pos2)> = frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Line { from, to, color: c, .. } if *c == color => Some((*from, *to)),
+                _ => None,
+            })
+            .collect();
+        let x = state.center().x;
+        let y_top = state.bottom() + 2.0;
+        if sub_rect.left() - 2.0 > x {
+            // 常规 ∟：有横段
+            assert!(links.len() >= 2);
+        } else {
+            // 退化：只画竖段，止于徽标上缘外 2pt；绝不出现横穿徽标的横段
+            let vertical = links
+                .iter()
+                .find(|(a, b)| (a.x - x).abs() < 0.01 && (b.x - x).abs() < 0.01)
+                .unwrap_or_else(|| panic!("缺少竖段：{links:?}"));
+            let bottom = vertical.0.y.max(vertical.1.y);
+            assert!((bottom - (sub_rect.top() - 2.0)).abs() < 0.01, "退化竖段应止于徽标上缘外 2pt");
+            assert_eq!(links.len(), 1, "退化情形只许有一条竖段（横段会横穿字）：{links:?}");
+            assert!((vertical.0.y.min(vertical.1.y) - y_top).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn the_token_number_never_runs_into_the_subagent_count() {
+        for width in [MIN_INNER_WIDTH, 320.0] {
+            let mut r = row("x", State::Working, 72);
+            r.session_id = "sess-a".into();
+            r.context_pct = Some(1.0);
+            r.subagent_count = 12;
+            let ledger = ledger_with("sess-a", 165_000_000);
+            let frame = run_frame_full(
+                &[r],
+                width,
+                300.0,
+                &ledger.view(),
+                true,
+                &config::Config::default(),
+                None,
+            );
+            let ctx = text_rect_of(&frame, "上下文 100%");
+            let tok = text_rect_of(&frame, "165.0M");
+            let sub = text_rect_of(&frame, "子代理 12");
+            assert!(tok.left() >= ctx.right() - 0.01, "token 压到上下文：{width}");
+            assert!(tok.right() <= sub.left() + 0.01, "token 压到子代理：宽 {width} tok={tok:?} sub={sub:?}");
+        }
+    }
+
+    #[test]
+    fn the_running_label_never_runs_into_the_token_number() {
+        let mut r = row("x", State::Working, 72);
+        r.session_id = "sess-a".into();
+        r.context_pct = Some(1.0);
+        r.subagent_count = 1;
+        r.bg_task_count = 1;
+        let ledger = ledger_with("sess-a", 165_000_000);
+        let narrow = run_frame_full(&[r.clone()], MIN_INNER_WIDTH, 300.0, &ledger.view(), true, &config::Config::default(), None);
+        let narrow_texts = drawn_texts(&narrow);
+        let tok = text_rect_of(&narrow, "165.0M");
+        let label = narrow_texts
+            .iter()
+            .find(|(t, _, _)| t.starts_with("后台") || t.starts_with("子代理"))
+            .map(|(t, _, _)| t.clone())
+            .expect("必须有右段徽标");
+        let label_rect = narrow
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::Text { pos, text, size, family, width, .. } if *text == label => Some(paint::text_rect(*pos, *width, *size, *family)),
+                _ => None,
+            })
+            .unwrap();
+        assert!(tok.right() <= label_rect.left() + 0.01, "窄窗下 token 压到运行徽标：tok={tok:?} label={label_rect:?}");
+        // 窄窗放不下完整文案时退让为只留后台
+        assert_eq!(label, "后台 1", "窄窗下应退让为只留后台文案");
+
+        let wide = run_frame_full(&[r], 420.0, 300.0, &ledger.view(), true, &config::Config::default(), None);
+        assert!(painted_texts(&wide).contains("子代理 1 后台 1"), "宽窗下应显示合并文案");
+    }
+
+    #[test]
+    fn the_header_shows_the_whole_machines_total_and_the_row_shows_its_own() {
+        let mut a = row("会话甲", State::Working, 125);
+        a.session_id = "sess-a".into();
+        let mut b = row("会话乙", State::Done, 125);
+        b.session_id = "sess-b".into();
+        let mut ledger = ledger_with("sess-a", 72_000_000);
+        let extra = usage::parse_usage_line(
+            &serde_json::json!({
+                "type": "assistant",
+                "timestamp": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                "uuid": "u-gone",
+                "cwd": "D:/p/proj",
+                "message": {"usage": {"cache_read_input_tokens": 93_000_000u64}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(ledger.add("sess-gone", &extra));
+        let frame = run_frame_full(
+            &[a, b],
+            320.0,
+            400.0,
+            &ledger.view(),
+            true,
+            &config::Config::default(),
+            None,
+        );
+        let texts: Vec<String> = drawn_texts(&frame).into_iter().map(|(t, _, _)| t).collect();
+        assert!(texts.iter().any(|t| t == "● claude 会话 · 2 个 · 全部 165.0M"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "72.0M"));
+        assert!(texts.iter().any(|t| t == "0"));
+    }
+
+    #[test]
+    fn a_non_claude_row_does_not_print_an_unknown_token_count_as_zero() {
+        for src in [view::Source::Dsh, view::Source::Hermes] {
+            let mut r = row("外部会话", State::Working, 10);
+            r.session_id = "external-1".into();
+            r.source = src;
+            let frame = run_at(&[r], 320.0);
+            let texts: Vec<String> = drawn_texts(&frame).into_iter().map(|(t, _, _)| t.clone()).collect();
+            assert!(
+                !texts.iter().any(|t| t == "0"),
+                "{src:?} 行不该把不知道的 token 画成 0：{texts:?}"
+            );
+            assert!(!painted_texts(&frame).contains("全部 "), "没有 Claude 行时不显示全机总量");
+        }
+        // Claude 行的 0 是真值，照旧画
+        let frame = run_at(&[row("claude 会话", State::Done, 10)], 320.0);
+        assert!(drawn_texts(&frame).iter().any(|(t, _, _)| t == "0"));
+    }
+
+    #[test]
+    fn sources_draw_section_bands_and_count_only_present_sources() {
+        let mut c = row("Claude 会话", State::Working, 10);
+        c.session_id = "c1".into();
+        let mut d = row("dsh 会话", State::Working, 20);
+        d.session_id = "session-1".into();
+        d.source = view::Source::Dsh;
+
+        let two = run_ops_sized(
+            &[c.clone(), d.clone()],
+            320.0,
+            420.0,
+            &config::Config::default(),
+        );
+        let texts: Vec<String> = drawn_texts(&two).into_iter().map(|(t, _, _)| t).collect();
+        assert!(texts.iter().any(|t| t == "● 会话 · 2 个（claude 1 · dsh 1）"), "{texts:?}");
+        assert_eq!(band_rects(&two), 2, "claude 与 dsh 各一块实心灰底");
+        assert_eq!(texts.iter().filter(|t| *t == "claude").count(), 2, "分区条假粗体重绘两遍");
+        assert_eq!(texts.iter().filter(|t| *t == "dsh").count(), 2);
+
+        let only_c = run_ops_sized(&[c.clone()], 320.0, 300.0, &config::Config::default());
+        let tc = painted_texts(&only_c);
+        assert!(tc.contains("● claude 会话 · 1 个"));
+        assert_eq!(band_rects(&only_c), 0, "只有 claude 时一块灰底都没有");
+        let labels: Vec<String> = drawn_texts(&only_c).into_iter().map(|(t, _, _)| t).collect();
+        assert!(!labels.iter().any(|t| t == "claude" || t == "dsh"));
+
+        let only_d = run_ops_sized(&[d.clone()], 320.0, 300.0, &config::Config::default());
+        assert!(painted_texts(&only_d).contains("● 会话 · 1 个（dsh 1）"));
+        assert_eq!(band_rects(&only_d), 0);
+
+        let mut h = row("Hermes 会话", State::Done, 30);
+        h.session_id = "local-1".into();
+        h.source = view::Source::Hermes;
+        let three = run_ops_sized(&[h, c, d], 320.0, 520.0, &config::Config::default());
+        let texts: Vec<String> = drawn_texts(&three).into_iter().map(|(t, _, _)| t).collect();
+        for label in ["claude", "dsh", "hermes"] {
+            assert!(texts.iter().any(|t| t == label), "缺少 {label} 分区条");
+        }
+        assert_eq!(band_rects(&three), 3);
+        assert!(texts.iter().position(|t| t == "hermes") < texts.iter().position(|t| t == "claude"));
+        assert!(texts.iter().any(|t| t == "● 会话 · 3 个（hermes 1 · claude 1 · dsh 1）"), "{texts:?}");
+    }
+
+    #[test]
+    fn a_gone_host_shows_exited_and_not_the_stale_state_word() {
+        let mut r = row("样例项目", State::Working, 10);
+        r.host_gone = true;
+        let frame = run_at(&[r], 320.0);
+        let text = painted_texts(&frame);
+        assert!(text.contains(EXITED_LABEL), "宿主退出必须显示已退出：{text}");
+        assert!(!text.contains("工作中"), "不许再画过期状态词：{text}");
+        let op = frame
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::Text { text, color, .. } if text == EXITED_LABEL => Some(*color),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(op, EXITED_COLOR);
+    }
+
+    #[test]
+    fn a_renaming_row_shows_the_edit_buffer_instead_of_the_name() {
+        let mut r = row("原名", State::Working, 10);
+        r.session_id = "s1".into();
+        let renaming = RenameState {
+            session_id: "s1".into(),
+            buffer: "新名字".into(),
+            focus_requested: true,
+        };
+        let frame = run_frame_full(
+            &[r],
+            360.0,
+            300.0,
+            &usage::LedgerView::default(),
+            true,
+            &config::Config::default(),
+            Some(&renaming),
+        );
+        let texts: Vec<String> = drawn_texts(&frame).into_iter().map(|(t, _, _)| t).collect();
+        assert!(texts.iter().any(|t| t == "新名字"), "编辑缓冲必须画出来：{texts:?}");
+        assert!(!texts.iter().any(|t| t == "原名"), "编辑中不再画原名");
+        assert!(frame.fit.rename_action.is_none());
+    }
+
+    #[test]
+    fn font_families_follow_the_old_stack_rules() {
+        let mut r = row("v3 报告 2026", State::Working, 125);
+        r.subagent_count = 2;
+        let frame = run_at(&[r], 320.0);
+        let family_of = |needle: &str| {
+            frame
+                .ops
+                .iter()
+                .find_map(|op| match op {
+                    DrawOp::Text { text, family, .. } if text == needle => Some(*family),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("没画出 {needle:?}"))
+        };
+        // 顶栏、会名不走数码字体（Text 族）
+        assert_eq!(family_of("● claude 会话 · 1 个"), Family::Text);
+        assert_eq!(family_of("v3 报告 2026"), Family::Text);
+        // 计时、状态词、上下文、子代理走比例族（数字由数码子集提供）
+        assert_eq!(family_of("02:05"), Family::Proportional);
+        assert_eq!(family_of("工作中"), Family::Proportional);
+        assert_eq!(family_of("上下文 36%"), Family::Proportional);
+        assert_eq!(family_of("子代理 2"), Family::Proportional);
+
+        // 宽度对照：同一字号下比例族的数字是数码宽度，会名族不是
+        let te = test_engine();
+        let prop0 = te.measure("0", 15.0, Family::Proportional);
+        let text0 = te.measure("0", 15.0, Family::Text);
+        assert!(prop0 > 0.0);
+        assert!((prop0 - text0).abs() > 1.0, "会名族的 0 不该等于数码宽度：{prop0} vs {text0}");
+    }
+
+    #[test]
+    fn bar_colours_identify_sessions_and_separator_uses_our_constant() {
+        let mut a = row("甲", State::Done, 10);
+        a.session_id = "sess-a".into();
+        let mut b = row("乙", State::Working, 20);
+        b.session_id = "sess-b".into();
+        let rows = vec![a, b];
+        let frame = run_at(&rows, 320.0);
+        let bars: Vec<(f32, Color32)> = frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Rect { rect, color, .. }
+                    if (rect.width() - BAR_WIDTH).abs() < 0.01
+                        && (rect.height() - BAR_HEIGHT).abs() < 0.01 =>
+                {
+                    Some((rect.center().y, *color))
+                }
+                _ => None,
+            })
+            .collect();
+        let expect = colors_for_display(&rows, &assign_colors(&rows), 2);
+        assert_eq!(bars.len(), 2, "两条会话两根色块");
+        assert_eq!(bars[0].1, expect[0]);
+        assert_eq!(bars[1].1, expect[1]);
+        assert_ne!(bars[0].1, bars[1].1, "两条可见会话必须不同色");
+
+        let rules: Vec<&DrawOp> = frame
+            .ops
+            .iter()
+            .filter(|op| matches!(op, DrawOp::Line { color, .. } if *color == RULE_COLOR))
+            .collect();
+        assert!(!rules.is_empty(), "必须有分隔线");
+        for op in rules {
+            assert!(matches!(op, DrawOp::Line { color, .. } if *color == RULE_COLOR));
+        }
+    }
+
+
+    #[test]
+    fn rendering_ops_reaches_the_dib_with_ink_and_rounded_corners() {
+        let te = test_engine();
+        let frame = layout_panel(
+            &te,
+            &[row("样例项目", State::Working, 72)],
+            &usage::LedgerView::default(),
+            true,
+            &config::Config::default(),
+            None,
+            Vec2::new(DEFAULT_INNER_W, DEFAULT_INNER_H),
+        );
+        let mut surf = native::Surface::new(DEFAULT_INNER_W as usize, DEFAULT_INNER_H as usize).unwrap();
+        surf.clear_opaque(PANEL_FILL);
+        paint::render_ops(surf.dc(), &frame.ops, &te, 1.0);
+        surf.apply_rounding(PANEL_ROUNDING);
+        let px = surf.pixels_mut();
+        assert_eq!(px[0], 0, "圆角外应全透明（预乘 alpha=0）");
+        assert_eq!(px[100 * DEFAULT_INNER_W as usize + 160], 0xFFFF_FFFF, "面板内部空白处应为不透明白");
+        let ink = px.iter().filter(|&&p| (p >> 24) == 255 && (p & 0x00FF_FFFF) != 0x00FF_FFFF).count();
+        assert!(ink > 200, "GDI 必须真的把文字和线画进 DIB（非白不透明像素只有 {ink} 个）");
     }
 }

@@ -473,6 +473,42 @@ impl Surface {
         unsafe { std::slice::from_raw_parts_mut(self.bits, self.width * self.height) }
     }
 
+    /// 内存 DC（GDI 绘制用）：把 DIB 当画布，文字/矩形/线由 `paint` 模块画上去。
+    pub fn dc(&self) -> *mut c_void {
+        self.dc
+    }
+
+    /// 把整块缓冲清成不透明纯色（GDI 绘制前的底）。alpha 字节此处只是占位，
+    /// 绘制完成后由 [`Self::apply_rounding`] 按圆角覆盖率统一写回。
+    pub fn clear_opaque(&mut self, color: Color32) {
+        let p = 0xFF00_0000u32 | ((color.r() as u32) << 16) | ((color.g() as u32) << 8) | color.b() as u32;
+        for px in self.pixels_mut().iter_mut() {
+            *px = p;
+        }
+    }
+
+    /// 绘制完成后：按圆角覆盖率给每个像素写回 alpha 并预乘 RGB。
+    ///
+    /// 面板内部覆盖率为 1（alpha = 255，RGB 原样）；圆角外的角落覆盖率为 0（全透明）；
+    /// 弧上像素得到抗锯齿的半透明预乘值。GDI 写出的 alpha 字节在这里被覆盖。
+    pub fn apply_rounding(&mut self, radius_px: f32) {
+        let (w, h) = (self.width, self.height);
+        let buf = self.pixels_mut();
+        for y in 0..h {
+            for x in 0..w {
+                let a = (rounded_coverage(w, h, radius_px, x, y) * 255.0).round().clamp(0.0, 255.0) as u32;
+                let p = buf[y * w + x];
+                let r = (p >> 16) & 0xff;
+                let g = (p >> 8) & 0xff;
+                let b = p & 0xff;
+                let r8 = (r * a + 127) / 255;
+                let g8 = (g * a + 127) / 255;
+                let b8 = (b * a + 127) / 255;
+                buf[y * w + x] = (a << 24) | (r8 << 16) | (g8 << 8) | b8;
+            }
+        }
+    }
+
     /// 填充纯色圆角面板（圆角外全透明，边缘像素按覆盖率抗锯齿）。
     pub fn fill_rounded(&mut self, radius_px: f32, color: Color32) {
         let (w, h) = (self.width, self.height);
@@ -531,6 +567,25 @@ impl Drop for Surface {
     }
 }
 
+/// 像素 `(x, y)` 落在圆角矩形内的覆盖率（0..=1，边缘按几何距离做一像素抗锯齿）。
+fn rounded_coverage(width: usize, height: usize, radius: f32, x: usize, y: usize) -> f32 {
+    let w = width as f32;
+    let h = height as f32;
+    let r = radius.max(0.0).min(w / 2.0).min(h / 2.0);
+    let half_w = w / 2.0;
+    let half_h = h / 2.0;
+    let corners = (half_w - r).max(0.0);
+    let corners_y = (half_h - r).max(0.0);
+    let px = x as f32 + 0.5;
+    let py = y as f32 + 0.5;
+    let qx = (px - half_w).abs() - corners;
+    let qy = (py - half_h).abs() - corners_y;
+    let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+    let inside = qx.max(qy).min(0.0);
+    let dist = outside + inside - r;
+    (0.5 - dist).clamp(0.0, 1.0)
+}
+
 /// 纯像素函数：把 `width × height` 的缓冲区填成带圆角抗锯齿的预乘 BGRA 纯色面板。
 pub fn fill_rounded_premul(
     buf: &mut [u32],
@@ -539,24 +594,10 @@ pub fn fill_rounded_premul(
     radius: f32,
     color: Color32,
 ) {
-    let w = width as f32;
-    let h = height as f32;
-    let r = radius.max(0.0).min(w / 2.0).min(h / 2.0);
-    let half_w = w / 2.0;
-    let half_h = h / 2.0;
-    let corners = (half_w - r).max(0.0);
-    let corners_y = (half_h - r).max(0.0);
     let base_alpha = color.a() as f32;
     for y in 0..height {
         for x in 0..width {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            let qx = (px - half_w).abs() - corners;
-            let qy = (py - half_h).abs() - corners_y;
-            let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
-            let inside = qx.max(qy).min(0.0);
-            let dist = outside + inside - r;
-            let coverage = (0.5 - dist).clamp(0.0, 1.0);
+            let coverage = rounded_coverage(width, height, radius, x, y);
             let a = (coverage * base_alpha).round().clamp(0.0, 255.0) as u32;
             let r8 = (color.r() as u32 * a + 127) / 255;
             let g8 = (color.g() as u32 * a + 127) / 255;
@@ -605,6 +646,22 @@ mod tests {
             a > 0 && a < 255
         });
         assert!(has_soft, "圆角边缘应有抗锯齿产生的半透明像素");
+    }
+
+    #[test]
+    fn clear_and_apply_rounding_yields_premultiplied_corners() {
+        let mut s = Surface::new(40, 30).unwrap();
+        s.clear_opaque(Color32::WHITE);
+        s.apply_rounding(10.0);
+        let px = s.pixels_mut();
+        assert_eq!(px[15 * 40 + 20], 0xFFFF_FFFF, "面板内部应是不透明白");
+        assert_eq!(px[0], 0, "左上角圆角外必须全透明");
+        let mut black = Surface::new(40, 30).unwrap();
+        black.clear_opaque(Color32::BLACK);
+        black.apply_rounding(10.0);
+        let buf = black.pixels_mut();
+        assert_eq!(buf[15 * 40 + 20], 0xFF00_0000, "黑色面板内部预乘后 alpha=255、RGB=0");
+        assert_eq!(buf[0], 0);
     }
 
     #[test]

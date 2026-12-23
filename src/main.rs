@@ -22,6 +22,7 @@
 mod paths;
 mod geom;
 mod native;
+mod paint;
 mod config;
 mod doctor;
 mod hook;
