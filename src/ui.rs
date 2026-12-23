@@ -343,6 +343,119 @@ fn drag_threshold_reached(press: Pos2, cursor: Vec2) -> bool {
     dx * dx + dy * dy > DRAG_THRESHOLD * DRAG_THRESHOLD
 }
 
+/// 双击/三击判定用的点击序列状态（同一行、双击窗口内的连续点击）。
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ClickState {
+    session_id: Option<String>,
+    /// 上一次点击时刻（秒，`App::now` 的单调时钟）。
+    at: f64,
+    /// 本轮连续点击次数（1 = 单击、2 = 双击、3+ = 三击）。
+    count: u32,
+}
+
+/// 一次未发生拖动（未越过拖动阈值）的点击在命中行上的结局。
+#[derive(Debug, Clone, PartialEq)]
+enum ClickOutcome {
+    Single { id: String },
+    Double { id: String },
+    Triple { id: String },
+}
+
+/// 把系统双击间隔（ms）换算成秒并夹取；取不到时退回 Windows 默认 500 ms。
+fn double_click_window_secs(ms: Option<u32>) -> f64 {
+    ms.map(cursor::clamp_double_click_secs).unwrap_or(0.5)
+}
+
+/// 点击序列分类（纯函数）：同一行、距上次点击不超过 `window_secs` ⇒ 计数加一，
+/// 第二次为双击、第三次及以上为三击；否则重新从单击开始。没有命中行 ⇒ 状态清空。
+fn classify_click(
+    state: &ClickState,
+    session_id: Option<&str>,
+    now: f64,
+    window_secs: f64,
+) -> (ClickState, Option<ClickOutcome>) {
+    let Some(id) = session_id else {
+        return (ClickState::default(), None);
+    };
+    let same = state.session_id.as_deref() == Some(id)
+        && now >= state.at
+        && (now - state.at) <= window_secs
+        && state.count >= 1;
+    if same {
+        let count = state.count.saturating_add(1);
+        let outcome = if count >= 3 {
+            ClickOutcome::Triple { id: id.to_owned() }
+        } else {
+            ClickOutcome::Double { id: id.to_owned() }
+        };
+        (
+            ClickState {
+                session_id: Some(id.to_owned()),
+                at: now,
+                count,
+            },
+            Some(outcome),
+        )
+    } else {
+        (
+            ClickState {
+                session_id: Some(id.to_owned()),
+                at: now,
+                count: 1,
+            },
+            Some(ClickOutcome::Single { id: id.to_owned() }),
+        )
+    }
+}
+
+/// 改名提交到 `names.json` 的结局（纯函数结果，便于单测）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RenameCommit {
+    /// 文本与进入改名时的原名完全一致：不写盘、不造覆盖。
+    Unchanged,
+    /// 已写入 `names.json`（含空串/全空白 ⇒ 删除覆盖）。
+    Saved,
+    /// `names::set` 返回 false（没有变化），未写盘。
+    SetReturnedFalse,
+    /// 写盘失败（本进程内不生效已无从谈起，但错误必须记日志）。
+    SaveFailed(String),
+}
+
+/// 把一次改名提交落到 `names.json`（纯逻辑：只碰磁盘上的 names.json 与传入目录）。
+///
+/// 与旧版 `App::ui` 的提交分支逐条对齐：
+/// - `text == original` ⇒ [`RenameCommit::Unchanged`]（不写盘）；
+/// - 空/全空白 ⇒ `names::normalize` 为 `None` ⇒ 删除该会话覆盖、恢复默认/注册表名；
+/// - 其他 ⇒ 设置覆盖并原子写盘（`.tmp` 不残留），写失败返回错误文本（调用方只记日志）。
+fn commit_rename_text(
+    session_id: &str,
+    original: &str,
+    text: &str,
+    dir: &Path,
+) -> RenameCommit {
+    if text == original {
+        return RenameCommit::Unchanged;
+    }
+    let mut names = crate::names::load_from(dir);
+    if !crate::names::set(&mut names, session_id, text) {
+        return RenameCommit::SetReturnedFalse;
+    }
+    match crate::names::save_to(dir, &names) {
+        Ok(()) => RenameCommit::Saved,
+        Err(e) => RenameCommit::SaveFailed(e.to_string()),
+    }
+}
+
+/// 改名编辑框的跨帧状态（原生 EDIT 顶层小窗 + 进入时的原名）。
+struct RenameEditState {
+    session_id: String,
+    /// 进入改名时该行显示的名字（提交内容与它完全相同时不写盘）。
+    original: String,
+    edit: native::RenameEdit,
+    /// 上一次定位的客户区物理像素矩形（只有变化才重新 `SetWindowPos`）。
+    last_rect: (i32, i32, i32, i32),
+}
+
 /// 自动贴合（窗口高度随会话条数伸缩）的跨帧状态与闸门。
 ///
 /// 闸门与旧版 `App::auto_fit` 一致：
@@ -404,7 +517,13 @@ struct PressState {
     session: DragSession,
     press_screen: Pos2,
     armed: bool,
+    /// 按下时刻（秒）：证据兜底在按下后的宽限窗口内不抢跑（松开消息可能还在队列里；
+    /// 合成/注入的按下也不会立刻被物理键状态判死）。
+    since: f64,
 }
+
+/// 按下后多久才开始用物理键状态做「松开事件丢了」的兜底（秒）。
+const BUTTON_FALLBACK_GRACE_SECS: f64 = 0.2;
 
 /// 启动时把窗口原点夹回可见桌面（纯函数包装，便于单测）。
 fn clamp_startup_panel(pos: Pos2, size: Vec2, monitor_at: &dyn Fn(Pos2) -> Option<Rect>) -> Pos2 {
@@ -446,6 +565,10 @@ struct App {
     hits: Vec<RowHit>,
     /// 上一次悬停光标类型（变化时记诊断日志）。
     last_cursor: Option<native::CursorKind>,
+    /// 双击/三击点击序列（同一行、双击窗口内连续点击）。
+    click: ClickState,
+    /// 正在改名的那一行（原生 EDIT 弹窗）。
+    rename_edit: Option<RenameEditState>,
 }
 
 impl App {
@@ -563,9 +686,96 @@ impl App {
         native::set_cursor(kind);
     }
 
+    /// 进入某一行改名：写诊断、弹出原生 EDIT 小窗并预填当前显示名。
+    fn enter_rename(&mut self, session_id: &str, dbl: bool, tri: bool) {
+        diag_log(&format!(
+            "row rename entry id={session_id} dbl={dbl} tri={tri}"
+        ));
+        if self.rename_edit.is_some() {
+            self.cancel_rename("replaced");
+        }
+        let Some(hit) = self
+            .hits
+            .iter()
+            .find(|h| h.session_id == session_id)
+            .cloned()
+        else {
+            return; // 行已不可见：改名入口只在行可见时有效
+        };
+        let (x, y, w, h) = edit_rect_px(self.panel, self.ppp, &hit);
+        let face = self
+            .cjk_face
+            .as_deref()
+            .unwrap_or(paint::FALLBACK_FACE);
+        let font_px = (NAME_SIZE * self.ppp).round().max(1.0) as i32;
+        match native::RenameEdit::open(
+            x,
+            y,
+            w,
+            h,
+            &hit.display_name,
+            face,
+            font_px,
+            self.cfg.always_on_top,
+        ) {
+            Ok(edit) => {
+                diag_log(&format!(
+                    "rename edit open id={} rect=({x},{y},{w},{h}) font_px={font_px}",
+                    hit.session_id
+                ));
+                self.rename_edit = Some(RenameEditState {
+                    session_id: hit.session_id,
+                    original: hit.display_name,
+                    edit,
+                    last_rect: (x, y, w, h),
+                });
+            }
+            Err(e) => diag_log(&format!("rename open failed: {e}")),
+        }
+    }
+
+    /// 取消改名（Esc / 失焦 / 面板按下 / 行消失 / 被新的改名替换）：不写盘。
+    fn cancel_rename(&mut self, reason: &str) {
+        if let Some(state) = self.rename_edit.take() {
+            diag_log(&format!(
+                "rename cancelled id={} reason={reason}",
+                state.session_id
+            ));
+        }
+    }
+
+    /// 提交改名（Enter）：与进入时原名完全相同 ⇒ 不写盘；空/全空白 ⇒ 删除覆盖恢复默认。
+    fn commit_rename(&mut self) {
+        let Some(state) = self.rename_edit.take() else {
+            return;
+        };
+        let text = state.edit.text();
+        if text == state.original {
+            // 用户只是按了 Enter、没改字：不凭空造一条覆盖（旧版行为），也不写盘。
+            return;
+        }
+        let dir = paths::real_names_dir();
+        diag_log(&format!(
+            "rename commit id={} chars={} dir={}",
+            state.session_id,
+            text.chars().count(),
+            dir.display()
+        ));
+        match commit_rename_text(&state.session_id, state.original.as_str(), &text, &dir) {
+            RenameCommit::Unchanged => {}
+            RenameCommit::Saved => diag_log("rename saved"),
+            RenameCommit::SaveFailed(e) => diag_log(&format!("改名写盘失败：{e}")),
+            RenameCommit::SetReturnedFalse => diag_log("rename set returned false"),
+        }
+    }
+
     fn on_press(&mut self, cx: i32, cy: i32) {
         if self.press.is_some() {
             return;
+        }
+        // 点在面板上（EDIT 之外的区域）：改名失焦取消，再按原逻辑开始按下/拖动。
+        if self.rename_edit.is_some() {
+            self.cancel_rename("panel press");
         }
         let local = Pos2::new(cx as f32 / self.ppp, cy as f32 / self.ppp);
         let rect = Rect::from_min_size(Pos2::ZERO, self.panel.size());
@@ -593,6 +803,7 @@ impl App {
             session,
             press_screen,
             armed: false,
+            since: self.now(),
         });
     }
 
@@ -615,6 +826,8 @@ impl App {
                 return false;
             }
             armed = true;
+            // 移动过阈值 ⇒ 这次按下不是点击（也不延续上一轮的点击序列）。
+            self.click = ClickState::default();
             diag_log(&format!("→ drag_started: {kind:?}"));
             let cur_kind = match kind {
                 DragKind::Move => native::CursorKind::Arrow,
@@ -651,10 +864,31 @@ impl App {
         let Some(p) = self.press.take() else {
             return;
         };
-        if !p.armed {
+        if !p.armed && matches!(p.kind, DragKind::Move) {
             let local = Pos2::new(cx as f32 / self.ppp, cy as f32 / self.ppp);
-            if let Some(hit) = self.hits.iter().find(|h| h.rect.contains(local)) {
-                diag_log(&format!("row single click id={}", hit.session_id));
+            let hit = self.hits.iter().find(|h| h.rect.contains(local)).cloned();
+            let now = self.now();
+            let window = double_click_window_secs(cursor::double_click_ms());
+            let (new_state, outcome) = classify_click(
+                &self.click,
+                hit.as_ref().map(|h| h.session_id.as_str()),
+                now,
+                window,
+            );
+            self.click = new_state;
+            match outcome {
+                Some(ClickOutcome::Single { id }) => {
+                    diag_log(&format!("row single click id={id}"));
+                }
+                Some(ClickOutcome::Double { id }) => {
+                    self.click = ClickState::default();
+                    self.enter_rename(&id, true, false);
+                }
+                Some(ClickOutcome::Triple { id }) => {
+                    self.click = ClickState::default();
+                    self.enter_rename(&id, false, true);
+                }
+                None => {}
             }
         }
         self.last_pos = Some(self.panel.min);
@@ -672,8 +906,13 @@ impl App {
     }
 
     /// 证据兜底：左键已经松开但松开事件丢了 ⇒ 结束按下/拖动并释放捕获（本仓坑 #9）。
+    /// 按下后先让出 [`BUTTON_FALLBACK_GRACE_SECS`] 的宽限，别抢在下一条消息之前误杀。
     fn check_button_fallback(&mut self) -> bool {
-        if self.press.is_some() && !cursor::left_button_down() {
+        let ready = self
+            .press
+            .as_ref()
+            .is_some_and(|p| self.now() - p.since >= BUTTON_FALLBACK_GRACE_SECS);
+        if ready && !cursor::left_button_down() {
             native::release_capture();
             self.on_capture_lost();
             return true;
@@ -732,16 +971,45 @@ impl App {
             let mut rows = snap.rows;
             resolve_row_names(&mut rows, &snap.registry, &paths::real_names_dir());
             let size = self.panel.size();
+            // 改名中：面板原位继续显示编辑缓冲里的文字（旧版「原位换成单行输入框」语义），
+            // 弹窗覆盖在同一槽位上。
+            let renaming_input: Option<RenameState> = self.rename_edit.as_ref().map(|r| RenameState {
+                session_id: r.session_id.clone(),
+                buffer: r.edit.text(),
+                focus_requested: false,
+            });
             let frame = layout_panel(
                 &self.engine,
                 &rows,
                 &snap.ledger,
                 first_scan_done,
                 &self.cfg,
-                None,
+                renaming_input.as_ref(),
                 size,
             );
             self.hits = frame.rows.clone();
+            // 编辑框跟随该行的会名槽位（面板移动/缩放/自动贴高后位置会变）；行没了就取消。
+            let mut rename_row_missing = false;
+            let mut rename_new_rect: Option<(i32, i32, i32, i32)> = None;
+            if let Some(state) = self.rename_edit.as_ref() {
+                if let Some(hit) = frame.rows.iter().find(|h| h.session_id == state.session_id) {
+                    let rect = edit_rect_px(self.panel, self.ppp, hit);
+                    if rect != state.last_rect {
+                        rename_new_rect = Some(rect);
+                    }
+                } else {
+                    rename_row_missing = true;
+                }
+            }
+            if let Some(rect) = rename_new_rect {
+                if let Some(state) = self.rename_edit.as_mut() {
+                    state.edit.reposition(rect.0, rect.1, rect.2, rect.3);
+                    state.last_rect = rect;
+                }
+            }
+            if rename_row_missing {
+                self.cancel_rename("row gone");
+            }
             self.surface.clear_opaque(PANEL_FILL);
             paint::render_ops(self.surface.dc(), &frame.ops, &self.engine, self.ppp);
             self.surface.apply_rounding(PANEL_ROUNDING * self.ppp);
@@ -883,6 +1151,8 @@ pub fn run() -> Result<(), String> {
         geom_diag: None,
         hits: Vec::new(),
         last_cursor: None,
+        click: ClickState::default(),
+        rename_edit: None,
     };
 
     // 首帧先画好再显示，避免出现空白/旧尺寸的闪帧。
@@ -910,9 +1180,23 @@ pub fn run() -> Result<(), String> {
         }
         if let Some((cx, cy)) = native::take_release() {
             app.on_release(cx, cy);
+            rendered = true;
         }
         if native::take_capture_lost() {
             app.on_capture_lost();
+        }
+        // 改名编辑框的键盘结局与失焦（消息泵拦截后记在这三个标志里）。
+        if native::take_rename_commit() {
+            app.commit_rename();
+            rendered = true;
+        }
+        if native::take_rename_cancel() {
+            app.cancel_rename("escape");
+            rendered = true;
+        }
+        if native::take_rename_blurred() && app.rename_edit.is_some() {
+            app.cancel_rename("focus lost");
+            rendered = true;
         }
         let woke = native::take_wake();
         let tick = native::take_timer();
@@ -2228,11 +2512,25 @@ fn plan_auto_fit(
 /// 横向控件间隙（原 egui 默认 `item_spacing.x`）。
 const ITEM_SPACING_X: f32 = 8.0;
 
-/// 一行的命中矩形（窗口局部 / 面板逻辑点）。ticket 04/05 的点击与改名前瞻使用。
+/// 一行的命中矩形（窗口局部 / 面板逻辑点）：整行点击区 + 会名槽位（改名编辑框定位）。
 #[derive(Debug, Clone)]
 struct RowHit {
     session_id: String,
+    /// 整行点击区域（行顶 → 行尾含行间空白，与旧版 `ui.interact` 的矩形一致）。
     rect: Rect,
+    /// 会名槽位（改名弹窗的客户区目标矩形，逻辑点）。
+    name_rect: Rect,
+    /// 进入改名时预填的当前显示名（全名，不是截断后的布局文本）。
+    display_name: String,
+}
+
+/// 编辑框客户区物理像素矩形：面板原点 + 行内会名槽位，按 ppp 换算（纯函数）。
+fn edit_rect_px(panel: Rect, ppp: f32, hit: &RowHit) -> (i32, i32, i32, i32) {
+    let x = ((panel.min.x + hit.name_rect.min.x) * ppp).round() as i32;
+    let y = ((panel.min.y + hit.name_rect.min.y) * ppp).round() as i32;
+    let w = (hit.name_rect.width() * ppp).round().max(1.0) as i32;
+    let h = (hit.name_rect.height() * ppp).round().max(1.0) as i32;
+    (x, y, w, h)
 }
 
 /// 一帧的布局产物。
@@ -2474,6 +2772,8 @@ fn subagent_link_ops(ops: &mut Vec<DrawOp>, state_rect: Rect, sub_rect: Rect, co
 struct RowDrawOut {
     y_after: f32,
     rename_action: Option<RenameAction>,
+    /// 会名槽位（逻辑点，面板局部）：改名编辑框按它定位与定宽。
+    name_rect: Rect,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2510,24 +2810,31 @@ fn draw_row_layout(
         color: bar_color,
     });
 
-    // 会名（改名中显示编辑缓冲里的文字）
+    // 会名（改名中显示编辑缓冲里的文字，按可用额度截断避免溢出面板）
+    let name_budget_w = name_budget(te, row, content_width);
     let display_name = match renaming {
-        Some(state) => state.buffer.clone(),
+        Some(state) => truncate_to_width(&state.buffer, name_budget_w.max(60.0), |s| {
+            te.measure(s, NAME_SIZE, Family::Text)
+        }),
         None => row_name(te, row, content_width),
     };
     let name_h = te.height(NAME_SIZE, Family::Text);
     let name_w = te.measure(&display_name, NAME_SIZE, Family::Text);
+    let name_x = content_left + BAR_WIDTH + ITEM_SPACING_X;
+    let name_y = top + (name_row_h - name_h) / 2.0;
     push_text(
         ops,
-        Pos2::new(
-            content_left + BAR_WIDTH + ITEM_SPACING_X,
-            top + (name_row_h - name_h) / 2.0,
-        ),
+        Pos2::new(name_x, name_y),
         &display_name,
         NAME_SIZE,
         Family::Text,
         TEXT_COLOR,
         name_w,
+    );
+    // 改名编辑框的目标槽位：与原会名同 x/y，宽 = name_budget（至少 60 逻辑点），高 = 会名行高。
+    let name_rect = Rect::from_min_size(
+        Pos2::new(name_x, top + (name_row_h - name_h) / 2.0),
+        Vec2::new(name_budget_w.max(60.0), name_row_h),
     );
 
     // 右组：计时在最右，状态词在它左边
@@ -2623,6 +2930,7 @@ fn draw_row_layout(
     RowDrawOut {
         y_after,
         rename_action: None,
+        name_rect,
     }
 }
 
@@ -2755,6 +3063,8 @@ fn layout_panel(
         hits.push(RowHit {
             session_id: row.session_id.clone(),
             rect: Rect::from_min_max(Pos2::new(left, row_top), Pos2::new(right, out.y_after)),
+            name_rect: out.name_rect,
+            display_name: row.name.clone(),
         });
         y = out.y_after;
     }
@@ -5349,5 +5659,170 @@ mod tests {
         assert!((panel.width() - 320.0).abs() < 0.01 && (panel.height() - 412.0).abs() < 0.01);
         assert!(suggested_rect_to_panel((10, 10, 10, 100), 1.5).is_none(), "零宽矩形不算");
         assert!(suggested_rect_to_panel((0, 0, 100, 100), 0.0).is_none(), "非法 ppp 不算");
+    }
+
+    // ---- ticket 05：点击序列 / 改名编辑框 / names 落盘 -------------------------
+
+    #[test]
+    fn click_sequence_classifies_single_double_and_triple_on_the_same_row() {
+        let w = 0.5;
+        let (st, out) = classify_click(&ClickState::default(), Some("s1"), 10.0, w);
+        assert_eq!(out, Some(ClickOutcome::Single { id: "s1".into() }));
+        assert_eq!((st.count, st.at), (1, 10.0));
+
+        let (st, out) = classify_click(&st, Some("s1"), 10.3, w);
+        assert_eq!(out, Some(ClickOutcome::Double { id: "s1".into() }));
+        assert_eq!((st.count, st.at), (2, 10.3), "窗口内第二次 → 双击");
+
+        let (st, out) = classify_click(&st, Some("s1"), 10.6, w);
+        assert_eq!(out, Some(ClickOutcome::Triple { id: "s1".into() }));
+        assert_eq!(st.count, 3, "窗口内第三次 → 三击");
+
+        // 换一行 ⇒ 重新从单击开始
+        let (st2, out) = classify_click(&st, Some("s2"), 10.7, w);
+        assert_eq!(out, Some(ClickOutcome::Single { id: "s2".into() }));
+        assert_eq!(st2.count, 1);
+
+        // 超过双击窗口 ⇒ 也重新从单击开始
+        let (st3, out) = classify_click(&st2, Some("s2"), 11.3, w);
+        assert_eq!(out, Some(ClickOutcome::Single { id: "s2".into() }));
+        assert_eq!(st3.count, 1);
+
+        // 没命中行 ⇒ 状态清空、无结局
+        let (st4, out) = classify_click(&st3, None, 11.4, w);
+        assert!(out.is_none());
+        assert_eq!(st4, ClickState::default());
+    }
+
+    #[test]
+    fn double_click_window_comes_from_the_system_setting_with_a_sane_fallback() {
+        assert!((double_click_window_secs(Some(500)) - 0.5).abs() < 1e-9);
+        assert!((double_click_window_secs(Some(100)) - 0.2).abs() < 1e-9, "下限 0.2s");
+        assert!((double_click_window_secs(Some(9000)) - 1.0).abs() < 1e-9, "上限 1.0s");
+        assert!((double_click_window_secs(None) - 0.5).abs() < 1e-9, "取不到退回系统默认 500ms");
+    }
+
+    #[test]
+    fn row_hit_name_rect_sits_in_the_name_slot_with_minimum_sixty_points() {
+        let mut r = row("示例会话", State::Working, 10);
+        r.session_id = "s1".into();
+        let cfg = config::Config::default();
+        let frame = run_ops_sized(&[r.clone()], DEFAULT_INNER_W, DEFAULT_INNER_H, &cfg);
+        let hit = frame.rows.first().expect("必须有一行命中");
+        let te = test_engine();
+        let expect_budget = name_budget(&te, &r, DEFAULT_INNER_W - 2.0 * INNER_MARGIN as f32)
+            .max(60.0);
+        assert!((hit.name_rect.min.x - (INNER_MARGIN as f32 + BAR_WIDTH + ITEM_SPACING_X)).abs() < 0.01,
+            "会名槽位从色块+间隙之后开始：{:?}", hit.name_rect);
+        assert!((hit.name_rect.width() - expect_budget).abs() < 0.01,
+            "改名框宽度 = name_budget（至少 60）：{} vs {}", hit.name_rect.width(), expect_budget);
+        assert!(
+            (hit.name_rect.height() - te.height(NAME_SIZE, Family::Text)).abs() < 0.01
+                || hit.name_rect.height() >= te.height(NAME_SIZE, Family::Text) - 0.01,
+            "高度贴合会名行"
+        );
+        assert_eq!(hit.display_name, "示例会话", "预填的是当前显示名（全名）");
+        assert!(hit.rect.contains(Pos2::new(hit.name_rect.center().x, hit.name_rect.center().y)),
+            "会名槽位必须落在整行命中区里");
+    }
+
+    #[test]
+    fn edge_band_presses_are_resize_not_row_clicks() {
+        // 边缘 8pt 带内按下 → kind=Resize（不进点击分类）；行内中部 → Move。
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(DEFAULT_INNER_W, DEFAULT_INNER_H));
+        assert!(resize_direction_at(rect, pos2(3.0, 100.0)).is_some());
+        assert!(resize_direction_at(rect, pos2(DEFAULT_INNER_W - 2.0, 100.0)).is_some());
+        assert!(resize_direction_at(rect, pos2(160.0, 3.0)).is_some());
+        assert!(resize_direction_at(rect, pos2(160.0, 100.0)).is_none());
+        // 行命中区不含 8pt 内边距那一圈：边缘按下即便没拖动也点不到行。
+        let mut r = row("示例", State::Working, 10);
+        r.session_id = "s1".into();
+        let frame = run_ops_sized(&[r], DEFAULT_INNER_W, DEFAULT_INNER_H, &config::Config::default());
+        let hit = frame.rows.first().unwrap();
+        assert!(!hit.rect.contains(pos2(2.0, hit.rect.center().y)));
+        assert!(!hit.rect.contains(pos2(DEFAULT_INNER_W - 2.0, hit.rect.center().y)));
+    }
+
+    #[test]
+    fn edit_rect_px_converts_panel_origin_and_ppp() {
+        let hit = RowHit {
+            session_id: "s1".into(),
+            rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 90.0)),
+            name_rect: Rect::from_min_size(Pos2::new(24.0, 10.0), Vec2::new(100.0, 22.0)),
+            display_name: "原名".into(),
+        };
+        let panel = Rect::from_min_size(Pos2::new(100.0, 200.0), Vec2::new(320.0, 412.0));
+        assert_eq!(edit_rect_px(panel, 1.0, &hit), (124, 210, 100, 22));
+        assert_eq!(edit_rect_px(panel, 1.5, &hit), (186, 315, 150, 33));
+    }
+
+    #[test]
+    fn commit_rename_writes_names_json_atomically_and_blank_restores_default() {
+        let d = tempdir("rename-commit");
+        // 预先放一条别的会话覆盖，验证不会被顺手清掉。
+        let mut seed = crate::names::Names::new();
+        seed.insert("other".into(), "别的名字".into());
+        crate::names::save_to(&d, &seed).unwrap();
+
+        assert_eq!(
+            commit_rename_text("s1", "原名", "新名字", &d),
+            RenameCommit::Saved
+        );
+        let loaded = crate::names::load_from(&d);
+        assert_eq!(loaded.get("s1").map(String::as_str), Some("新名字"));
+        assert_eq!(loaded.get("other").map(String::as_str), Some("别的名字"));
+        assert!(
+            std::fs::read_dir(&d)
+                .unwrap()
+                .flatten()
+                .all(|e| e.path().extension().and_then(|x| x.to_str()) != Some("tmp")),
+            "原子写不许留下 .tmp"
+        );
+
+        // 空串 / 全空白 ⇒ 删除该会话覆盖，恢复默认；其他会话不受影响
+        assert_eq!(
+            commit_rename_text("s1", "新名字", "", &d),
+            RenameCommit::Saved
+        );
+        let loaded = crate::names::load_from(&d);
+        assert!(!loaded.contains_key("s1"), "空串必须删掉覆盖");
+        assert_eq!(loaded.get("other").map(String::as_str), Some("别的名字"));
+
+        assert_eq!(
+            commit_rename_text("other", "别的名字", "   ", &d),
+            RenameCommit::Saved
+        );
+        assert!(crate::names::load_from(&d).is_empty(), "全空白同样恢复默认");
+    }
+
+    #[test]
+    fn commit_rename_unchanged_does_not_touch_disk() {
+        let d = tempdir("rename-unchanged");
+        assert_eq!(
+            commit_rename_text("s1", "原名", "原名", &d),
+            RenameCommit::Unchanged
+        );
+        assert!(
+            std::fs::metadata(d.join("names.json")).is_err(),
+            "按 Enter 没改字：不得写出 names.json（也不得凭空造覆盖）"
+        );
+    }
+
+    #[test]
+    fn names_override_takes_effect_in_the_next_frame_layout() {
+        let d = tempdir("rename-next-frame");
+        assert_eq!(
+            commit_rename_text("s1", "原名", "改名后的标题", &d),
+            RenameCommit::Saved
+        );
+        let mut r = row("原名", State::Working, 10);
+        r.session_id = "s1".into();
+        let mut rows = vec![r];
+        resolve_row_names(&mut rows, &crate::registry::Registry::new(), &d);
+        assert_eq!(rows[0].name, "改名后的标题");
+        let frame = run_ops_sized(&rows, DEFAULT_INNER_W, DEFAULT_INNER_H, &config::Config::default());
+        let texts: Vec<String> = drawn_texts(&frame).into_iter().map(|(t, _, _)| t).collect();
+        assert!(texts.iter().any(|t| t == "改名后的标题"), "下一帧必须画新名：{texts:?}");
+        assert!(!texts.iter().any(|t| t == "原名"), "旧名不该再出现：{texts:?}");
     }
 }

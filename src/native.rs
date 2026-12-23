@@ -12,7 +12,7 @@
 
 use crate::geom::Color32;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 
 /// 轮询线程通知 UI 线程“有新城快照”的自定义消息。
 pub const WM_APP_WAKE: u32 = 0x8000 + 1;
@@ -20,11 +20,14 @@ pub const WM_APP_WAKE: u32 = 0x8000 + 1;
 const TIMER_ID: usize = 1;
 
 const WM_DESTROY: u32 = 0x0002;
+const WM_KILLFOCUS: u32 = 0x0008;
 const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_SETCURSOR: u32 = 0x0020;
 const WM_DISPLAYCHANGE: u32 = 0x007E;
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_CHAR: u32 = 0x0102;
 const WM_TIMER: u32 = 0x0113;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
@@ -32,13 +35,29 @@ const WM_LBUTTONUP: u32 = 0x0202;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_DPICHANGED: u32 = 0x02E0;
+const WM_SETFONT: u32 = 0x0030;
+const WM_SETTEXT: u32 = 0x000C;
+const EM_SETSEL: u32 = 0x00B1;
+const VK_RETURN: usize = 0x0D;
+const VK_ESCAPE: usize = 0x1B;
 
 const WS_POPUP: u32 = 0x8000_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
+const WS_BORDER: u32 = 0x0080_0000;
+const ES_LEFT: u32 = 0x0000;
+const ES_AUTOHSCROLL: u32 = 0x0080;
 const WS_EX_LAYERED: u32 = 0x0008_0000;
 const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 const WS_EX_TOPMOST: u32 = 0x0000_0008;
+const DEFAULT_CHARSET: u32 = 1;
+const OUT_DEFAULT_PRECIS: u32 = 0;
+const CLIP_DEFAULT_PRECIS: u32 = 0;
+const ANTIALIASED_QUALITY: u32 = 4;
+const DEFAULT_PITCH: u32 = 0;
+const FF_DONTCARE: u32 = 0;
 
 const SW_SHOWNOACTIVATE: i32 = 4;
+const SW_SHOW: i32 = 5;
 const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
@@ -82,6 +101,12 @@ static DPI_RECT_T: AtomicI32 = AtomicI32::new(0);
 static DPI_RECT_R: AtomicI32 = AtomicI32::new(0);
 static DPI_RECT_B: AtomicI32 = AtomicI32::new(0);
 static DISPLAY_CHANGED: AtomicBool = AtomicBool::new(false);
+
+// 改名编辑框（原生 EDIT 顶层小窗）的消息槽位：Enter/Esc/失焦由消息泵拦截后记在这里。
+static RENAME_EDIT_HWND: AtomicIsize = AtomicIsize::new(0);
+static RENAME_COMMIT: AtomicBool = AtomicBool::new(false);
+static RENAME_CANCEL: AtomicBool = AtomicBool::new(false);
+static RENAME_BLURRED: AtomicBool = AtomicBool::new(false);
 
 #[repr(C)]
 struct WndClassExW {
@@ -222,6 +247,13 @@ unsafe extern "system" {
     fn ReleaseCapture() -> i32;
     fn SetCursor(cursor: *mut c_void) -> *mut c_void;
     fn GetWindowRect(hwnd: *mut c_void, rect: *mut WRect) -> i32;
+    fn SetFocus(hwnd: *mut c_void) -> *mut c_void;
+    fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    fn AdjustWindowRectEx(rect: *mut WRect, style: u32, menu: i32, ex_style: u32) -> i32;
+    fn GetWindowTextLengthW(hwnd: *mut c_void) -> i32;
+    fn GetWindowTextW(hwnd: *mut c_void, buf: *mut u16, max: i32) -> i32;
+    fn SetWindowTextW(hwnd: *mut c_void, text: *const u16) -> i32;
+    fn SendMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
 }
 
 #[link(name = "gdi32")]
@@ -238,6 +270,22 @@ unsafe extern "system" {
     ) -> *mut c_void;
     fn SelectObject(dc: *mut c_void, obj: *mut c_void) -> *mut c_void;
     fn DeleteObject(obj: *mut c_void) -> i32;
+    fn CreateFontW(
+        height: i32,
+        width: i32,
+        escapement: i32,
+        orientation: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        strike_out: u32,
+        charset: u32,
+        out_precision: u32,
+        clip_precision: u32,
+        quality: u32,
+        pitch_and_family: u32,
+        face: *const u16,
+    ) -> *mut c_void;
 }
 
 fn lparam_xy(lparam: isize) -> (i32, i32) {
@@ -287,7 +335,12 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_CAPTURECHANGED => {
-            CAPTURE_LOST.store(true, Ordering::Release);
+            // 只在左键**确实还按着**时才算「拖动中途丢了捕获」：我们自己松开/释放捕获时
+            // 物理键已经抬起，不该把一个尚未处理的点击判成捕获丢失（合成的
+            // WM_LBUTTONDOWN/UP 消息也会走到这里，物理键同样没按着）。
+            if crate::cursor::left_button_down() {
+                CAPTURE_LOST.store(true, Ordering::Release);
+            }
             0
         }
         WM_SETCURSOR => {
@@ -523,17 +576,223 @@ pub fn post_wake(hwnd: isize) {
 }
 
 /// 从消息队列取一条并分发。返回 `false` = 收到 `WM_QUIT` 或队列出错。
+///
+/// 改名编辑框的 Enter/Esc 在这里拦截：Enter/Esc 的 `WM_KEYDOWN` 直接记标志并吞掉，
+/// 不交给 EDIT 也不调 `TranslateMessage`（否则会再生成一个会响铃的 `WM_CHAR '\r'`）；
+/// 残留的 `WM_CHAR 13/27` 同样吞掉。失焦（`WM_KILLFOCUS`）记标志后照常分发。
 pub fn pump_message() -> bool {
-    let mut msg: Msg = unsafe { std::mem::zeroed() };
-    let r = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
-    if r <= 0 {
-        return false;
+    loop {
+        let mut msg: Msg = unsafe { std::mem::zeroed() };
+        let r = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
+        if r <= 0 {
+            return false;
+        }
+        let edit = RENAME_EDIT_HWND.load(Ordering::Relaxed);
+        let is_edit = edit != 0 && msg.hwnd as isize == edit;
+        if is_edit && msg.message == WM_KEYDOWN {
+            if msg.wparam == VK_RETURN {
+                RENAME_COMMIT.store(true, Ordering::Release);
+                continue;
+            }
+            if msg.wparam == VK_ESCAPE {
+                RENAME_CANCEL.store(true, Ordering::Release);
+                continue;
+            }
+        }
+        if is_edit && msg.message == WM_CHAR && (msg.wparam == 13 || msg.wparam == 27) {
+            continue;
+        }
+        if is_edit && msg.message == WM_KILLFOCUS {
+            RENAME_BLURRED.store(true, Ordering::Release);
+        }
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        return true;
     }
-    unsafe {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+}
+
+/// 取走一次改名编辑框的提交请求（Enter）。
+pub fn take_rename_commit() -> bool {
+    RENAME_COMMIT.swap(false, Ordering::AcqRel)
+}
+
+/// 取走一次改名编辑框的取消请求（Esc）。
+pub fn take_rename_cancel() -> bool {
+    RENAME_CANCEL.swap(false, Ordering::AcqRel)
+}
+
+/// 取走一次改名编辑框的失焦事件（点到了面板别处 / 切走窗口）。
+pub fn take_rename_blurred() -> bool {
+    RENAME_BLURRED.swap(false, Ordering::AcqRel)
+}
+
+/// 改名用的原生 `EDIT` 顶层小窗（保证中文输入法原生可用）。
+///
+/// 定位在原会名位置：调用方给的是**客户区**的物理像素矩形 `(x, y, w, h)`；
+/// 外框按 `WS_BORDER` 用 `AdjustWindowRectEx` 换算。窗口带 `WS_EX_TOOLWINDOW`
+/// 不占任务栏；主窗口置顶时它同样置顶。
+pub struct RenameEdit {
+    hwnd: isize,
+    font: *mut c_void,
+    style: u32,
+    ex_style: u32,
+}
+
+impl RenameEdit {
+    pub fn open(
+        client_x: i32,
+        client_y: i32,
+        client_w: i32,
+        client_h: i32,
+        text: &str,
+        face: &str,
+        font_px: i32,
+        topmost: bool,
+    ) -> Result<Self, String> {
+        let style = WS_POPUP | WS_BORDER | ES_LEFT | ES_AUTOHSCROLL | WS_VISIBLE;
+        let ex_style = WS_EX_TOOLWINDOW | if topmost { WS_EX_TOPMOST } else { 0 };
+        let mut r = WRect {
+            left: 0,
+            top: 0,
+            right: client_w.max(1),
+            bottom: client_h.max(1),
+        };
+        unsafe {
+            AdjustWindowRectEx(&mut r, style, 0, ex_style);
+        }
+        let w = (r.right - r.left).max(1);
+        let h = (r.bottom - r.top).max(1);
+        let class_name = wide("EDIT");
+        let window_name = wide("");
+        let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        // 先清掉可能残留的旧标志，再挂上新句柄（消息泵按它拦截按键）。
+        RENAME_COMMIT.store(false, Ordering::Release);
+        RENAME_CANCEL.store(false, Ordering::Release);
+        RENAME_BLURRED.store(false, Ordering::Release);
+        let hwnd = unsafe {
+            CreateWindowExW(
+                ex_style,
+                class_name.as_ptr(),
+                window_name.as_ptr(),
+                style,
+                client_x + r.left,
+                client_y + r.top,
+                w,
+                h,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinstance,
+                std::ptr::null_mut(),
+            )
+        };
+        if hwnd.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(format!("创建改名编辑框失败：Win32 错误 {err}"));
+        }
+        RENAME_EDIT_HWND.store(hwnd as isize, Ordering::Release);
+        let face_w = wide(face);
+        let font = unsafe {
+            CreateFontW(
+                -font_px.max(1),
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                DEFAULT_PITCH | FF_DONTCARE,
+                face_w.as_ptr(),
+            )
+        };
+        let text_w = wide(text);
+        unsafe {
+            SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
+            SetWindowTextW(hwnd, text_w.as_ptr());
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
+            // 光标放到末尾（与旧版进入改名时的编辑习惯一致）。
+            SendMessageW(hwnd, EM_SETSEL, usize::MAX, -1);
+        }
+        Ok(Self {
+            hwnd: hwnd as isize,
+            font,
+            style,
+            ex_style,
+        })
     }
-    true
+
+    pub fn hwnd(&self) -> isize {
+        self.hwnd
+    }
+
+    /// 取编辑框当前文字（UTF-16 → String）。
+    pub fn text(&self) -> String {
+        let hwnd = self.hwnd as *mut c_void;
+        let len = unsafe { GetWindowTextLengthW(hwnd) };
+        if len <= 0 {
+            return String::new();
+        }
+        let cap = (len as usize).saturating_add(2).min(65_536);
+        let mut buf: Vec<u16> = vec![0; cap];
+        let n = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), cap as i32) };
+        if n <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..n as usize])
+    }
+
+    /// 把编辑框移到新的客户区物理像素矩形（面板移动/换行位置时跟随）。
+    pub fn reposition(&self, client_x: i32, client_y: i32, client_w: i32, client_h: i32) {
+        if self.hwnd == 0 {
+            return;
+        }
+        let (style, ex_style) = (self.style, self.ex_style);
+        let mut r = WRect {
+            left: 0,
+            top: 0,
+            right: client_w.max(1),
+            bottom: client_h.max(1),
+        };
+        unsafe {
+            AdjustWindowRectEx(&mut r, style, 0, ex_style);
+            SetWindowPos(
+                self.hwnd as *mut c_void,
+                std::ptr::null_mut(),
+                client_x + r.left,
+                client_y + r.top,
+                (r.right - r.left).max(1),
+                (r.bottom - r.top).max(1),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+impl Drop for RenameEdit {
+    fn drop(&mut self) {
+        unsafe {
+            if IsWindow(self.hwnd as *mut c_void) != 0 {
+                DestroyWindow(self.hwnd as *mut c_void);
+            }
+            if !self.font.is_null() {
+                DeleteObject(self.font);
+            }
+        }
+        if RENAME_EDIT_HWND.load(Ordering::Relaxed) == self.hwnd {
+            RENAME_EDIT_HWND.store(0, Ordering::Release);
+        }
+        RENAME_COMMIT.store(false, Ordering::Release);
+        RENAME_CANCEL.store(false, Ordering::Release);
+        RENAME_BLURRED.store(false, Ordering::Release);
+    }
 }
 
 /// 顶层分层窗口句柄的薄封装。
