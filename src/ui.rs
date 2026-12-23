@@ -6,6 +6,7 @@
 //! 暂挂 `#![allow(dead_code)]`（ticket 02/04 接回后删除）。
 
 use crate::config;
+use crate::cursor;
 use crate::geom::{Color32, Pos2, Rect, ResizeDirection, Vec2, vec2};
 use crate::model::State;
 use crate::native;
@@ -23,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 后台轮询线程写入、渲染线程每帧读取的快照。
 ///
@@ -332,6 +333,443 @@ const AUTO_FIT_BOTTOM_PAD: f32 = ROW_BOTTOM_GAP;
 /// 面板四角的圆角半径（pt）。与旧版一致：10pt。
 const PANEL_ROUNDING: f32 = 10.0;
 
+/// 按下后移动多少逻辑点才真正进入拖动（原 egui 的拖动阈值；点击/双击靠它区分）。
+const DRAG_THRESHOLD: f32 = 3.0;
+
+/// 按下点到当前光标的位移是否已超过拖动阈值。
+fn drag_threshold_reached(press: Pos2, cursor: Vec2) -> bool {
+    let dx = cursor.x - press.x;
+    let dy = cursor.y - press.y;
+    dx * dx + dy * dy > DRAG_THRESHOLD * DRAG_THRESHOLD
+}
+
+/// 自动贴合（窗口高度随会话条数伸缩）的跨帧状态与闸门。
+///
+/// 闸门与旧版 `App::auto_fit` 一致：
+/// 1. 首轮扫描还没落地时不动；
+/// 2. 正在按下/拖动/缩放时不动；
+/// 3. 条数没变且目标高度变化 ≤ 2pt 时不动（用户手动拉出来的高度不被拽回）。
+#[derive(Default, Clone, Debug)]
+struct AutoFitState {
+    rows: Option<usize>,
+    need: Option<f32>,
+    last_ppp: Option<f32>,
+}
+
+impl AutoFitState {
+    /// 缩放系数变了 ⇒ 清空记录，强制下一帧重新贴合一次（同一缩放不重复触发）。
+    fn on_scale_change(&mut self, ppp: f32) {
+        if self.last_ppp == Some(ppp) {
+            return;
+        }
+        self.last_ppp = Some(ppp);
+        self.rows = None;
+        self.need = None;
+    }
+
+    /// 显示设置变化（分辨率/换屏）后强制重新贴合。
+    fn reset(&mut self) {
+        self.rows = None;
+        self.need = None;
+    }
+
+    /// 跑一帧自动贴合决策；返回 `None` = 不动，`Some((size, pos))` = 目标几何。
+    fn plan(
+        &mut self,
+        rows: usize,
+        first_scan_done: bool,
+        dragging: bool,
+        metrics: &PanelFit,
+        panel: Rect,
+        monitor: Option<Rect>,
+    ) -> Option<(Vec2, Option<Pos2>)> {
+        if !first_scan_done || dragging {
+            return None;
+        }
+        let target = auto_fit_target(rows, metrics, panel, monitor);
+        let layout_changed = self.need.is_none_or(|n| (n - target).abs() > 2.0);
+        if self.rows == Some(rows) && !layout_changed {
+            return None;
+        }
+        self.rows = Some(rows);
+        self.need = Some(target);
+        plan_auto_fit(rows, metrics, panel, Some(panel), monitor)
+    }
+}
+
+/// 按下后的拖动/缩放会话（`armed` = 已越过拖动阈值、几何开始跟手）。
+#[derive(Debug, Clone, Copy)]
+struct PressState {
+    kind: DragKind,
+    session: DragSession,
+    press_screen: Pos2,
+    armed: bool,
+}
+
+/// 启动时把窗口原点夹回可见桌面（纯函数包装，便于单测）。
+fn clamp_startup_panel(pos: Pos2, size: Vec2, monitor_at: &dyn Fn(Pos2) -> Option<Rect>) -> Pos2 {
+    screen::clamp_with(pos, size, monitor_at)
+}
+
+/// `WM_DPICHANGED` 的物理像素建议矩形 → 逻辑点面板矩形（纯函数，便于单测）。
+fn suggested_rect_to_panel(rect: (i32, i32, i32, i32), ppp: f32) -> Option<Rect> {
+    if !(ppp.is_finite() && ppp > 0.0) {
+        return None;
+    }
+    let (l, t, r, b) = rect;
+    let pos = Pos2::new(l as f32 / ppp, t as f32 / ppp);
+    let size = Vec2::new((r - l) as f32 / ppp, (b - t) as f32 / ppp);
+    (size.x > 0.0 && size.y > 0.0).then(|| Rect::from_min_size(pos, size))
+}
+
+/// 挂件主线程的全部可变状态：窗口几何、分层表面、拖动会话与自动贴合记录。
+struct App {
+    cfg: config::Config,
+    saved_pos: [f32; 2],
+    hwnd: isize,
+    ppp: f32,
+    cjk_face: Option<String>,
+    engine: TextEngine,
+    surface: native::Surface,
+    /// 面板（= 窗口）在屏幕坐标里的逻辑点矩形 —— 位置与尺寸的唯一真源。
+    panel: Rect,
+    snapshot: Snapshot,
+    /// 正在按下 / 拖动 / 缩放（`None` = 静止）。
+    press: Option<PressState>,
+    /// 最近一次记住的位置与它开始稳定的时刻（秒）。
+    last_pos: Option<Pos2>,
+    pos_stable_since: Option<f64>,
+    started: Instant,
+    auto_fit: AutoFitState,
+    geom_diag: Option<String>,
+    /// 最近一帧画出的行命中矩形（ticket 05 改名交互用；本票的单点日志也读它）。
+    hits: Vec<RowHit>,
+    /// 上一次悬停光标类型（变化时记诊断日志）。
+    last_cursor: Option<native::CursorKind>,
+}
+
+impl App {
+    fn now(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+
+    fn monitor_at(&self, p: Pos2) -> Option<Rect> {
+        screen::monitor_rect_at_points(p, self.ppp)
+    }
+
+    /// 让绘制表面（DIB）与当前面板的逻辑尺寸 × ppp 一致；尺寸没变时不重建。
+    fn sync_surface(&mut self) -> Result<(), String> {
+        let Some((_, _, Some((w, h)))) =
+            window::to_pixels(self.panel.min, Some(self.panel.size()), self.ppp)
+        else {
+            return Err("面板几何换算失败（ppp 或坐标非法）".into());
+        };
+        let (w, h) = (w as usize, h as usize);
+        if self.surface.width() != w || self.surface.height() != h {
+            self.surface = native::Surface::new(w, h)?;
+        }
+        Ok(())
+    }
+
+    /// 把新的面板几何立刻落到窗口上（`with_size=false` 时只移动、不改尺寸）。
+    fn apply_panel(&mut self, new_panel: Rect, with_size: bool) -> Result<(), String> {
+        self.panel = new_panel;
+        let outer = if with_size { Some(new_panel.size()) } else { None };
+        window::apply(self.hwnd, self.ppp, new_panel.min, outer);
+        self.sync_surface()
+    }
+
+    /// 诊断（`diag.enable` 才生效）：几何变了才记一行，字段是纯 CPU 窗口模型的等价量。
+    fn log_geometry(&mut self) {
+        if std::fs::metadata(crate::paths::real_diag_enable_path()).is_err() {
+            return;
+        }
+        let win_px = native::window_rect(self.hwnd)
+            .map(|(l, t, r, b)| format!("{l},{t},{r},{b}"))
+            .unwrap_or_else(|| "-".into());
+        let mon = self
+            .monitor_at(self.panel.center())
+            .map(|r| {
+                format!(
+                    "{:.0},{:.0} {:.0}x{:.0}",
+                    r.min.x,
+                    r.min.y,
+                    r.width(),
+                    r.height()
+                )
+            })
+            .unwrap_or_else(|| "-".into());
+        let line = format!(
+            "geom ppp={:.3} win_px=[{win_px}] panel_pt=({:.1},{:.1} {:.1}x{:.1}) mon@pt=[{mon}]",
+            self.ppp,
+            self.panel.min.x,
+            self.panel.min.y,
+            self.panel.width(),
+            self.panel.height(),
+        );
+        if self.geom_diag.as_deref() == Some(line.as_str()) {
+            return;
+        }
+        self.geom_diag = Some(line.clone());
+        diag_log(&line);
+    }
+
+    /// 记住窗口位置：停稳 ≥1 秒、真的动了、坐标可信、整窗在屏幕里才写盘（写失败静默）。
+    fn remember_window_pos(&mut self) {
+        if self.press.is_some() {
+            return;
+        }
+        let now = self.now();
+        let cur = self.panel.min;
+        if self.last_pos != Some(cur) {
+            self.last_pos = Some(cur);
+            self.pos_stable_since = Some(now);
+            return;
+        }
+        let stable_for = now - self.pos_stable_since.unwrap_or(now);
+        let cur_arr = [cur.x, cur.y];
+        let on_screen =
+            screen::clamp_onto_nearest_monitor_points(cur, self.panel.size(), self.ppp) == cur;
+        if !should_save_pos(cur_arr, self.saved_pos, stable_for, on_screen) {
+            return;
+        }
+        self.cfg.window_pos = cur_arr;
+        if config::save_to(&paths::real_config_path(), &self.cfg).is_ok() {
+            self.saved_pos = cur_arr;
+        }
+    }
+
+    /// 没在按下/拖动时，按当前光标位置与窗口矩形刷新悬停光标（边缘 8pt 带显示缩放光标）。
+    fn update_hover_cursor(&mut self) {
+        let Some(c) = cursor::screen_pos() else {
+            return;
+        };
+        let Some((l, t, r, b)) = native::window_rect(self.hwnd) else {
+            return;
+        };
+        let local = Pos2::new(
+            (c.x - l as f32) / self.ppp,
+            (c.y - t as f32) / self.ppp,
+        );
+        let rect = Rect::from_min_size(
+            Pos2::ZERO,
+            Vec2::new((r - l) as f32 / self.ppp, (b - t) as f32 / self.ppp),
+        );
+        let kind = native::cursor_kind_for_direction(resize_direction_at(rect, local));
+        if self.last_cursor != Some(kind) {
+            self.last_cursor = Some(kind);
+            diag_log(&format!("hover cursor={kind:?}"));
+        }
+        native::set_cursor(kind);
+    }
+
+    fn on_press(&mut self, cx: i32, cy: i32) {
+        if self.press.is_some() {
+            return;
+        }
+        let local = Pos2::new(cx as f32 / self.ppp, cy as f32 / self.ppp);
+        let rect = Rect::from_min_size(Pos2::ZERO, self.panel.size());
+        let kind = match resize_direction_at(rect, local) {
+            Some(dir) => DragKind::Resize(dir),
+            None => DragKind::Move,
+        };
+        let press_screen = match cursor::screen_pos() {
+            Some(v) => Pos2::new(v.x / self.ppp, v.y / self.ppp),
+            None => self.panel.min + local.to_vec2(),
+        };
+        diag_log(&format!(
+            "press client=({cx},{cy}) local=({:.1},{:.1}) kind={kind:?}",
+            local.x, local.y
+        ));
+        let session = DragSession {
+            kind,
+            outer: self.panel,
+            inner: self.panel,
+            pointer: press_screen.to_vec2(),
+            last: None,
+        };
+        self.press = Some(PressState {
+            kind,
+            session,
+            press_screen,
+            armed: false,
+        });
+    }
+
+    /// 鼠标移动（按住期间）：越过阈值后按 `plan_drag` 跟手改窗口几何。
+    /// 返回是否真的改了面板几何（调用方据此决定立刻重绘）。
+    fn on_mouse_move(&mut self) -> bool {
+        let Some(p) = self.press.as_ref() else {
+            return false;
+        };
+        let Some(c) = cursor::screen_pos() else {
+            return false;
+        };
+        let cursor_now = Vec2::new(c.x / self.ppp, c.y / self.ppp);
+        let mut armed = p.armed;
+        let press_screen = p.press_screen;
+        let session = p.session;
+        let kind = p.kind;
+        if !armed {
+            if !drag_threshold_reached(press_screen, cursor_now) {
+                return false;
+            }
+            armed = true;
+            diag_log(&format!("→ drag_started: {kind:?}"));
+            let cur_kind = match kind {
+                DragKind::Move => native::CursorKind::Arrow,
+                DragKind::Resize(dir) => native::cursor_kind_for_direction(Some(dir)),
+            };
+            native::set_cursor(cur_kind);
+        }
+        let ppp = self.ppp;
+        let geo = plan_drag(&session, cursor_now, Vec2::ZERO, &|pt| {
+            screen::monitor_rect_at_points(pt, ppp)
+        });
+        let Some(mut p) = self.press.take() else {
+            return false;
+        };
+        p.armed = armed;
+        let Some(geo) = geo else {
+            self.press = Some(p);
+            return false;
+        };
+        if p.session.last == Some(geo) {
+            self.press = Some(p);
+            return false;
+        }
+        p.session.last = Some(geo);
+        self.press = Some(p);
+        let with_size = geo.outer.is_some() || geo.inner.is_some();
+        let size = geo.inner.or(geo.outer).unwrap_or(self.panel.size());
+        let new_panel = Rect::from_min_size(geo.pos, size);
+        let _ = self.apply_panel(new_panel, with_size);
+        true
+    }
+
+    fn on_release(&mut self, cx: i32, cy: i32) {
+        let Some(p) = self.press.take() else {
+            return;
+        };
+        if !p.armed {
+            let local = Pos2::new(cx as f32 / self.ppp, cy as f32 / self.ppp);
+            if let Some(hit) = self.hits.iter().find(|h| h.rect.contains(local)) {
+                diag_log(&format!("row single click id={}", hit.session_id));
+            }
+        }
+        self.last_pos = Some(self.panel.min);
+        self.pos_stable_since = Some(self.now());
+    }
+
+    fn on_capture_lost(&mut self) {
+        if let Some(p) = self.press.take() {
+            diag_log(&format!("capture lost (armed={})", p.armed));
+            if p.armed {
+                self.last_pos = Some(self.panel.min);
+                self.pos_stable_since = Some(self.now());
+            }
+        }
+    }
+
+    /// 证据兜底：左键已经松开但松开事件丢了 ⇒ 结束按下/拖动并释放捕获（本仓坑 #9）。
+    fn check_button_fallback(&mut self) -> bool {
+        if self.press.is_some() && !cursor::left_button_down() {
+            native::release_capture();
+            self.on_capture_lost();
+            return true;
+        }
+        false
+    }
+
+    fn on_dpi_changed(&mut self, dpi: u32, suggested: Option<(i32, i32, i32, i32)>) {
+        let new_ppp = dpi as f32 / 96.0;
+        if !(new_ppp.is_finite() && new_ppp > 0.0) {
+            return;
+        }
+        let old_ppp = self.ppp;
+        self.ppp = new_ppp;
+        // 系统建议的矩形是物理像素；换算回逻辑点，并按新缩放夹回可见桌面。
+        if let Some(panel) = suggested.and_then(|r| suggested_rect_to_panel(r, new_ppp)) {
+            let clamped = screen::clamp_with(panel.min, panel.size(), &|p| {
+                screen::monitor_rect_at_points(p, new_ppp)
+            });
+            self.panel = Rect::from_min_size(clamped, panel.size());
+        } else {
+            let clamped = screen::clamp_with(self.panel.min, self.panel.size(), &|p| {
+                screen::monitor_rect_at_points(p, new_ppp)
+            });
+            self.panel = Rect::from_min_size(clamped, self.panel.size());
+        }
+        self.engine = TextEngine::new(self.cjk_face.as_deref(), new_ppp);
+        self.auto_fit.on_scale_change(new_ppp);
+        window::apply(self.hwnd, self.ppp, self.panel.min, Some(self.panel.size()));
+        let _ = self.sync_surface();
+        diag_log(&format!(
+            "dpi changed ppp {:.3} -> {:.3}",
+            old_ppp, new_ppp
+        ));
+    }
+
+    fn on_display_change(&mut self) {
+        let ppp = self.ppp;
+        let clamped = screen::clamp_with(self.panel.min, self.panel.size(), &|p| {
+            screen::monitor_rect_at_points(p, ppp)
+        });
+        let new_panel = Rect::from_min_size(clamped, self.panel.size());
+        if new_panel != self.panel {
+            let _ = self.apply_panel(new_panel, true);
+        }
+        self.auto_fit.reset();
+        diag_log("display changed: reclamped + refit scheduled");
+    }
+
+    /// 排一帧、提交到窗口，并在帧尾按会话条数与版面高度自动贴合。
+    fn render(&mut self) -> Result<(), String> {
+        self.auto_fit.on_scale_change(self.ppp);
+        for _ in 0..4 {
+            let snap: SnapshotData = self.snapshot.lock().map(|r| r.clone()).unwrap_or_default();
+            let first_scan_done = snap.first_scan_done;
+            let mut rows = snap.rows;
+            resolve_row_names(&mut rows, &snap.registry, &paths::real_names_dir());
+            let size = self.panel.size();
+            let frame = layout_panel(
+                &self.engine,
+                &rows,
+                &snap.ledger,
+                first_scan_done,
+                &self.cfg,
+                None,
+                size,
+            );
+            self.hits = frame.rows.clone();
+            self.surface.clear_opaque(PANEL_FILL);
+            paint::render_ops(self.surface.dc(), &frame.ops, &self.engine, self.ppp);
+            self.surface.apply_rounding(PANEL_ROUNDING * self.ppp);
+            self.surface.present(self.hwnd)?;
+
+            let monitor = self.monitor_at(self.panel.center());
+            let dragging = self.press.is_some();
+            if let Some((new_size, pos)) = self.auto_fit.plan(
+                rows.len(),
+                first_scan_done,
+                dragging,
+                &frame.fit,
+                self.panel,
+                monitor,
+            ) {
+                let new_panel = Rect::from_min_size(pos.unwrap_or(self.panel.min), new_size);
+                if new_panel != self.panel {
+                    self.apply_panel(new_panel, true)?;
+                    continue; // 按新尺寸/新位置再画一帧
+                }
+            }
+            break;
+        }
+        self.log_geometry();
+        Ok(())
+    }
+}
+
 // ---- 入口：窗口 + 轮询 + 消息循环 ---------------------------------------------
 
 pub fn run() -> Result<(), String> {
@@ -355,7 +793,8 @@ pub fn run() -> Result<(), String> {
     let cjk_face = picked
         .as_ref()
         .and_then(|(path, _)| path.file_name().and_then(|n| n.to_str()))
-        .and_then(paint::face_for_font_file);
+        .and_then(paint::face_for_font_file)
+        .map(str::to_owned);
     drop(picked);
     if !cjk_found {
         crate::dialog::show_message(
@@ -375,30 +814,32 @@ pub fn run() -> Result<(), String> {
     } else {
         Pos2::new(100.0, 100.0)
     };
-    let monitor_at = |p: Pos2| screen::monitor_rect_at_points(p, ppp);
-    let clamped = screen::clamp_with(pos, size, &monitor_at);
+    let clamped = clamp_startup_panel(pos, size, &|p| screen::monitor_rect_at_points(p, ppp));
     if clamped != pos {
         pos = clamped;
         cfg.window_pos = [pos.x, pos.y];
         let _ = config::save_to(&paths::real_config_path(), &cfg);
     }
-    let Some((x, y, Some((mut wpx, mut hpx)))) = window::to_pixels(pos, Some(size), ppp) else {
+    let Some((_x, _y, Some((mut wpx, mut hpx)))) = window::to_pixels(pos, Some(size), ppp)
+    else {
         return Err("窗口几何换算失败（ppp 或坐标非法）".into());
     };
-    let win = native::Window::create("claude-hud", x, y, wpx, hpx, cfg.always_on_top)?;
+    let win = native::Window::create("claude-hud", _x, _y, wpx, hpx, cfg.always_on_top)?;
     let hwnd = win.hwnd();
+    win.set_topmost(cfg.always_on_top);
 
     // 去掉 DWM 画在最外圈的 1px 边框（与旧版同一调用）。
     let removed = window::remove_border(hwnd);
     diag_log(&format!("dwm border removed = {removed}"));
 
-    // 以窗口所在显示器的 DPI 为准；若与创建前的估计不同，按新 ppp 重算几何。
+    // 以窗口所在显示器的 DPI 为准；若与创建前的估计不同，按新 ppp 重算几何与初夹。
     if let Some(dpi) = native::dpi_for_window(hwnd) {
         let actual = dpi as f32 / 96.0;
         if actual.is_finite() && actual > 0.0 && (actual - ppp).abs() > f32::EPSILON {
             ppp = actual;
-            let monitor_at2 = |p: Pos2| screen::monitor_rect_at_points(p, ppp);
-            let clamped = screen::clamp_with(pos, size, &monitor_at2);
+            let clamped = clamp_startup_panel(pos, size, &|p| {
+                screen::monitor_rect_at_points(p, ppp)
+            });
             if clamped != pos {
                 pos = clamped;
                 cfg.window_pos = [pos.x, pos.y];
@@ -412,40 +853,72 @@ pub fn run() -> Result<(), String> {
         }
     }
 
-    let mut surface = native::Surface::new(wpx as usize, hpx as usize)?;
-    surface.fill_rounded(PANEL_ROUNDING * ppp, PANEL_FILL);
-    surface.present(hwnd)?;
-    let engine = TextEngine::new(cjk_face, ppp);
-    win.show();
-    win.set_timer(cfg.poll_interval_ms);
-
-    diag_log(&format!(
-        "geom win_px=[{},{},{},{}] panel_pt=({:.1},{:.1} {:.1}x{:.1}) ppp={:.3}",
-        x,
-        y,
-        x + wpx,
-        y + hpx,
-        pos.x,
-        pos.y,
-        size.x,
-        size.y,
-        ppp
-    ));
-
+    let surface = native::Surface::new(wpx as usize, hpx as usize)?;
+    let engine = TextEngine::new(cjk_face.as_deref(), ppp);
+    let panel = Rect::from_min_size(pos, size);
     let snapshot: Snapshot = Arc::new(Mutex::new(SnapshotData::default()));
     let alive = Arc::new(AtomicBool::new(true));
+    let interval_ms = cfg.poll_interval_ms;
     let worker = spawn_poller(cfg.clone(), Arc::clone(&snapshot), hwnd, Arc::clone(&alive));
 
+    let mut app = App {
+        saved_pos: [pos.x, pos.y],
+        cfg,
+        hwnd,
+        ppp,
+        cjk_face,
+        engine,
+        surface,
+        panel,
+        snapshot,
+        press: None,
+        last_pos: None,
+        pos_stable_since: None,
+        started: Instant::now(),
+        auto_fit: AutoFitState {
+            rows: None,
+            need: None,
+            last_ppp: Some(ppp),
+        },
+        geom_diag: None,
+        hits: Vec::new(),
+        last_cursor: None,
+    };
+
+    // 首帧先画好再显示，避免出现空白/旧尺寸的闪帧。
+    if let Err(e) = app.render() {
+        diag_log(&format!("首帧提交失败：{e}"));
+    }
+    win.show();
+    win.set_timer(interval_ms);
+
     while native::pump_message() {
+        let mut rendered = false;
+        if let Some((dpi, rect)) = native::take_dpi_changed() {
+            app.on_dpi_changed(dpi, rect);
+            rendered = true;
+        }
+        if native::take_display_change() {
+            app.on_display_change();
+            rendered = true;
+        }
+        if let Some((cx, cy)) = native::take_press() {
+            app.on_press(cx, cy);
+        }
+        if native::take_mouse_move().is_some() && app.on_mouse_move() {
+            rendered = true;
+        }
+        if let Some((cx, cy)) = native::take_release() {
+            app.on_release(cx, cy);
+        }
+        if native::take_capture_lost() {
+            app.on_capture_lost();
+        }
         let woke = native::take_wake();
         let tick = native::take_timer();
-        if !woke && !tick {
-            continue;
-        }
-        // 只读快照（克隆几行 + 一份账本视图）：IO 全在后台线程。
-        let snap: SnapshotData = snapshot.lock().map(|r| r.clone()).unwrap_or_default();
         static FIRST_WAKE_LOGGED: AtomicBool = AtomicBool::new(false);
         if woke && !FIRST_WAKE_LOGGED.swap(true, Ordering::AcqRel) {
+            let snap = app.snapshot.lock().map(|r| r.clone()).unwrap_or_default();
             diag_log(&format!(
                 "首次唤醒：rows={} first_scan_done={} today_total={}",
                 snap.rows.len(),
@@ -453,22 +926,24 @@ pub fn run() -> Result<(), String> {
                 snap.ledger.total
             ));
         }
-        let mut rows = snap.rows;
-        resolve_row_names(&mut rows, &snap.registry, &paths::real_names_dir());
-        if render_frame(
-            &mut surface,
-            &engine,
-            hwnd,
-            &rows,
-            &snap.ledger,
-            snap.first_scan_done,
-            &cfg,
-        )
-        .is_err()
-        {
+        if woke || tick {
+            rendered = true;
+        }
+        // 拖动跟手兜底：即使移动消息丢了，定时器/唤醒也会按当前光标再算一次几何。
+        if app.press.as_ref().is_some_and(|p| p.armed) && app.on_mouse_move() {
+            rendered = true;
+        }
+        if app.check_button_fallback() {
+            rendered = true;
+        }
+        if app.press.is_none() {
+            app.update_hover_cursor();
+        }
+        if rendered && app.render().is_err() {
             // 单帧提交失败不终止挂件：下一轮会重画。
             diag_log("一帧提交失败（UpdateLayeredWindow），下一轮重试");
         }
+        app.remember_window_pos();
     }
 
     alive.store(false, Ordering::Relaxed);
@@ -492,28 +967,6 @@ fn resolve_row_names(
     crate::registry::apply(rows, registry);
     let overrides = crate::names::load_from(names_dir);
     crate::names::apply(rows, &overrides);
-}
-
-/// 按当前快照排一帧并提交到分层窗口。
-fn render_frame(
-    surface: &mut native::Surface,
-    engine: &TextEngine,
-    hwnd: isize,
-    rows: &[view::Row],
-    ledger: &usage::LedgerView,
-    first_scan_done: bool,
-    cfg: &config::Config,
-) -> Result<(), String> {
-    let ppp = engine.ppp();
-    let size = Vec2::new(
-        surface.width() as f32 / ppp,
-        surface.height() as f32 / ppp,
-    );
-    let frame = layout_panel(engine, rows, ledger, first_scan_done, cfg, None, size);
-    surface.clear_opaque(PANEL_FILL);
-    paint::render_ops(surface.dc(), &frame.ops, engine, ppp);
-    surface.apply_rounding(PANEL_ROUNDING * ppp);
-    surface.present(hwnd)
 }
 
 
@@ -1055,7 +1508,7 @@ fn should_save_pos(cur: [f32; 2], saved: [f32; 2], stable_for: f64, on_screen: b
 /// 纯函数，所以能单测。**"窗口真的被移动/缩放了吗"仍要人工验收**（发出去的是窗口
 /// 系统要执行的几何命令，无头测试里没有人去执行它）—— 但那一步之前的一切
 /// （边带判定、位移换算、互斥、收敛）都钉在断言上。
-fn resize_direction_at(
+pub(crate) fn resize_direction_at(
     rect: Rect,
     p: Pos2,
 ) -> Option<ResizeDirection> {
@@ -4650,5 +5103,251 @@ mod tests {
         assert!(header_ops.len() >= 2, "320pt 窄窗下多来源+总量顶栏必须折行：{joined:?}");
         assert_eq!(first_rule, header_ops.last().unwrap().1.y + te.height(HEADER_SIZE, Family::Text),
             "分隔线紧跟最后一行顶栏");
+    }
+
+    // ---- ticket 04：窗口行为（拖动阈值 / 自动贴合 / 启动夹取 / DPI）----------
+
+    fn auto_fit_fixture() -> PanelFit {
+        PanelFit {
+            header_h: 33.0,
+            row_h: 48.0,
+            row_advance: 94.0,
+            empty_h: 16.0,
+            available_h: 364.0,
+            double_clicked: None,
+            rename_action: None,
+        }
+    }
+
+    fn desk_2560() -> Rect {
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(2560.0, 1440.0))
+    }
+
+    #[test]
+    fn drag_starts_only_after_moving_past_the_threshold() {
+        let press = pos2(160.0, 180.0);
+        assert!(!drag_threshold_reached(press, vec2(162.9, 180.0)), "2.9pt 还只是点击");
+        assert!(
+            !drag_threshold_reached(press, vec2(162.0, 182.0)),
+            "斜向 2.83pt 也没到阈值"
+        );
+        assert!(drag_threshold_reached(press, vec2(163.1, 180.0)), "超过 3pt 才算拖动");
+        assert!(drag_threshold_reached(press, vec2(160.0, 184.0)));
+    }
+
+    #[test]
+    fn auto_fit_waits_for_the_first_scan_and_never_fights_the_user() {
+        let fit = auto_fit_fixture();
+        let monitor = desk_2560();
+        let panel = Rect::from_min_size(pos2(100.0, 100.0), vec2(320.0, 380.0));
+        let mut st = AutoFitState::default();
+        st.on_scale_change(1.0);
+
+        assert!(
+            st.plan(1, false, false, &fit, panel, Some(monitor)).is_none(),
+            "首轮扫描还没落地时不许照 0 行缩窗"
+        );
+        let (size, _) = st
+            .plan(1, true, false, &fit, panel, Some(monitor))
+            .expect("首扫落地后必须补上这次贴合");
+        assert_eq!(size, vec2(320.0, MIN_INNER_HEIGHT));
+
+        let panel2 = Rect::from_min_size(panel.min, size);
+        let fit2 = PanelFit {
+            available_h: MIN_INNER_HEIGHT - 16.0,
+            ..fit.clone()
+        };
+        assert!(
+            st.plan(1, true, false, &fit2, panel2, Some(monitor)).is_none(),
+            "条数没变时不许再改尺寸（手动拉出来的高度不被拽回）"
+        );
+
+        let mut st2 = AutoFitState {
+            last_ppp: Some(1.0),
+            ..Default::default()
+        };
+        assert!(
+            st2.plan(1, true, true, &fit, panel, Some(monitor)).is_none(),
+            "用户正在拖动/缩放，面板归他管"
+        );
+    }
+
+    #[test]
+    fn a_layout_height_change_refits_even_though_the_row_count_is_unchanged() {
+        let fit = auto_fit_fixture();
+        let monitor = desk_2560();
+        let panel = Rect::from_min_size(pos2(100.0, 100.0), vec2(320.0, 380.0));
+        let mut st = AutoFitState::default();
+        st.on_scale_change(1.0);
+        let (size, _) = st
+            .plan(4, true, false, &fit, panel, Some(monitor))
+            .expect("第一帧要贴");
+        // content_h(4) = 33 + 3×94 + 48 = 363；目标 = 380 + (363 − 364) + 8 = 387。
+        assert!((size.y - 387.0).abs() < 0.01);
+
+        let after_panel = Rect::from_min_size(panel.min, size);
+        let after = PanelFit {
+            available_h: 371.0,
+            ..fit.clone()
+        };
+        assert!(
+            st.plan(4, true, false, &after, after_panel, Some(monitor)).is_none(),
+            "版面没变时不动"
+        );
+        let taller = PanelFit {
+            header_h: 50.0,
+            ..after.clone()
+        };
+        let (size, _) = st
+            .plan(4, true, false, &taller, after_panel, Some(monitor))
+            .expect("顶栏换行后必须重贴，否则最后一条会被整个跳过");
+        assert!((size.y - 404.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn auto_fit_grows_even_by_a_single_point_but_tolerates_small_excess() {
+        let fit = auto_fit_fixture();
+        let monitor = desk_2560();
+        let tight = PanelFit {
+            available_h: 364.0,
+            row_h: 50.5,
+            ..fit.clone()
+        };
+        let at_386 = PanelFit {
+            available_h: 372.0,
+            ..tight.clone()
+        };
+        let inner = Rect::from_min_size(pos2(100.0, 100.0), vec2(320.0, 388.0));
+        let (size, _) = plan_auto_fit(4, &at_386, inner, Some(inner), Some(monitor))
+            .expect("差 1.5pt 也是装不下：必须长高");
+        assert!((size.y - 389.5).abs() < 0.01);
+
+        let at_391 = PanelFit {
+            available_h: 375.0,
+            ..tight.clone()
+        };
+        let inner = Rect::from_min_size(pos2(100.0, 100.0), vec2(320.0, 391.0));
+        assert!(
+            plan_auto_fit(4, &at_391, inner, Some(inner), Some(monitor)).is_none(),
+            "只多 1.5pt 的空白不值得改窗口"
+        );
+    }
+
+    #[test]
+    fn a_scale_change_forces_exactly_one_refit() {
+        let mut st = AutoFitState {
+            rows: Some(4),
+            need: Some(387.0),
+            last_ppp: Some(1.0),
+        };
+        st.on_scale_change(2.0);
+        assert_eq!(st.rows, None, "缩放变了 ⇒ 下一帧必须重新贴合高度");
+        assert_eq!(st.need, None);
+        assert_eq!(st.last_ppp, Some(2.0));
+
+        st.rows = Some(4);
+        st.on_scale_change(2.0);
+        assert_eq!(st.rows, Some(4), "同一个缩放不许每帧重贴");
+    }
+
+    #[test]
+    fn startup_position_is_clamped_into_the_visible_desktop() {
+        let monitor = desk_2560();
+        let monitor_at = |_p: Pos2| Some(monitor);
+        let size = vec2(DEFAULT_INNER_W, DEFAULT_INNER_H);
+        assert_eq!(
+            clamp_startup_panel(pos2(-484.0, 603.0), size, &monitor_at),
+            pos2(0.0, 603.0),
+            "历史事故坐标 [-484, 603] 必须夹回左界"
+        );
+        assert_eq!(
+            clamp_startup_panel(pos2(100.0, 100.0), size, &monitor_at),
+            pos2(100.0, 100.0),
+            "屏内位置一个像素都不动"
+        );
+        assert_eq!(
+            clamp_startup_panel(pos2(3000.0, -50.0), size, &monitor_at),
+            pos2(2560.0 - DEFAULT_INNER_W, 0.0)
+        );
+    }
+
+    #[test]
+    fn panel_geometry_roundtrips_through_physical_pixels_at_fractional_scales() {
+        let pos = pos2(100.0, 100.0);
+        let size = vec2(DEFAULT_INNER_W, DEFAULT_INNER_H);
+        let (x, y, Some((w, h))) = window::to_pixels(pos, Some(size), 1.5).unwrap() else {
+            panic!("150% 下几何换算失败");
+        };
+        assert_eq!((x, y, w, h), (150, 150, 480, 618));
+        assert!((w as f32 / 1.5 - size.x).abs() < 0.01);
+        assert!((h as f32 / 1.5 - size.y).abs() < 0.01);
+    }
+
+    #[test]
+    fn auto_fit_metrics_come_from_the_real_layout() {
+        let make_rows = |n: usize| -> Vec<view::Row> {
+            (0..n)
+                .map(|i| {
+                    let mut r = row(&format!("会话{i}"), State::Done, 10);
+                    r.session_id = format!("s{i}");
+                    r
+                })
+                .collect()
+        };
+        let rows = make_rows(4);
+        let frame = run_ops_sized(
+            &rows,
+            DEFAULT_INNER_W,
+            DEFAULT_INNER_H,
+            &config::Config::default(),
+        );
+        assert!((frame.fit.header_h - 33.0).abs() < 0.01, "实测 header_h={}", frame.fit.header_h);
+        assert!((frame.fit.row_h - 48.0).abs() < 0.01, "实测 row_h={}", frame.fit.row_h);
+        assert!((frame.fit.row_advance - 94.0).abs() < 0.01);
+        let monitor = desk_2560();
+        let panel = Rect::from_min_size(pos2(100.0, 100.0), vec2(DEFAULT_INNER_W, DEFAULT_INNER_H));
+        assert!(
+            (auto_fit_target(4, &frame.fit, panel, Some(monitor)) - 387.0).abs() < 0.01,
+            "四条会话目标高度应为 387（与旧版实测一致）"
+        );
+        let mut st = AutoFitState::default();
+        st.on_scale_change(1.0);
+        let (size, _) = st
+            .plan(4, true, false, &frame.fit, panel, Some(monitor))
+            .expect("四条应贴到 387");
+        assert!((size.y - 387.0).abs() < 0.01);
+
+        let one = run_ops_sized(
+            &rows[..1],
+            DEFAULT_INNER_W,
+            DEFAULT_INNER_H,
+            &config::Config::default(),
+        );
+        assert!(
+            (auto_fit_target(1, &one.fit, panel, Some(monitor)) - MIN_INNER_HEIGHT).abs() < 0.01,
+            "一条会话贴到最小高度 160"
+        );
+
+        let rows5 = make_rows(5);
+        let five = run_ops_sized(
+            &rows5,
+            DEFAULT_INNER_W,
+            DEFAULT_INNER_H,
+            &config::Config::default(),
+        );
+        assert!(
+            (auto_fit_target(5, &five.fit, panel, Some(monitor)) - 481.0).abs() < 0.01,
+            "五条会话长到 481，最后一条完整可见"
+        );
+    }
+
+    #[test]
+    fn dpi_suggested_rect_is_converted_to_logical_points() {
+        // 150% 下系统建议物理矩形 150,150 → 630x768 ⇒ 逻辑点 100,100 320x412。
+        let panel = suggested_rect_to_panel((150, 150, 630, 768), 1.5).expect("合法建议矩形");
+        assert!((panel.min.x - 100.0).abs() < 0.01 && (panel.min.y - 100.0).abs() < 0.01);
+        assert!((panel.width() - 320.0).abs() < 0.01 && (panel.height() - 412.0).abs() < 0.01);
+        assert!(suggested_rect_to_panel((10, 10, 10, 100), 1.5).is_none(), "零宽矩形不算");
+        assert!(suggested_rect_to_panel((0, 0, 100, 100), 0.0).is_none(), "非法 ppp 不算");
     }
 }
