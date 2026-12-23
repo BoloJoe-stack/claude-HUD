@@ -309,6 +309,18 @@ impl TextEngine {
         sz.cx.max(0)
     }
 
+    /// 在**当前 DC 上选中 `(size, kind)` 的字体**之后量一段文字的步进宽度（物理像素）。
+    ///
+    /// ⚠️ 度量与绘制必须共用这一把尺子。`draw_text` 原先推进 x 时复用 `extent_px`
+    /// 却没先把该段的字体选进测量 DC —— 那时候量的是上一次 [`Self::measure`] 留下的
+    /// 那个字体，混排串（`上下文 9%`、`165.0M`、`子代理 12`）的段间步进因此错位：
+    /// `%` 被画到排版框外、挤占了与今日 token 之间的 8pt 间隙（ticket 02 遗留缺陷，
+    /// 旧版墨迹间隙 10px，改正前 4px）。
+    fn extent_for(&self, size: f32, kind: Kind, text: &str) -> i32 {
+        self.select(size, kind);
+        self.extent_px(text)
+    }
+
     /// 量文字宽度（逻辑点）。按字体分段相加，与渲染时的推进完全一致。
     pub fn measure(&self, text: &str, size: f32, family: Family) -> f32 {
         if text.is_empty() {
@@ -317,8 +329,7 @@ impl TextEngine {
         let mut px = 0i32;
         for (digits, seg) in runs(text, family) {
             let kind = if digits { Kind::Digits } else { Kind::Cjk };
-            self.select(size, kind);
-            px = px.saturating_add(self.extent_px(seg));
+            px = px.saturating_add(self.extent_for(size, kind, seg));
         }
         px as f32 / self.ppp
     }
@@ -364,7 +375,8 @@ impl TextEngine {
                 let kind = if digits { Kind::Digits } else { Kind::Cjk };
                 let font = self.font(*size, kind);
                 let prev = SelectObject(dc, font);
-                let w = self.extent_px(seg);
+                // 先量（在本引擎的测量 DC 上选中同一字体）再画；步进与 `measure` 逐像素一致。
+                let w = self.extent_for(*size, kind, seg);
                 let segw: Vec<u16> = seg.encode_utf16().collect();
                 TextOutW(dc, x_px, baseline, segw.as_ptr(), segw.len() as i32);
                 SelectObject(dc, prev);
@@ -533,4 +545,5 @@ mod tests {
             "会名族里的数字不该走数码字体（{in_text_family} vs {digit_prop}）"
         );
     }
+
 }

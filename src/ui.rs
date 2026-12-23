@@ -435,7 +435,6 @@ pub fn run() -> Result<(), String> {
     let snapshot: Snapshot = Arc::new(Mutex::new(SnapshotData::default()));
     let alive = Arc::new(AtomicBool::new(true));
     let worker = spawn_poller(cfg.clone(), Arc::clone(&snapshot), hwnd, Arc::clone(&alive));
-    let overrides = crate::names::load_from(&paths::real_names_dir());
 
     while native::pump_message() {
         let woke = native::take_wake();
@@ -455,8 +454,7 @@ pub fn run() -> Result<(), String> {
             ));
         }
         let mut rows = snap.rows;
-        crate::registry::apply(&mut rows, &snap.registry);
-        crate::names::apply(&mut rows, &overrides);
+        resolve_row_names(&mut rows, &snap.registry, &paths::real_names_dir());
         if render_frame(
             &mut surface,
             &engine,
@@ -476,6 +474,24 @@ pub fn run() -> Result<(), String> {
     alive.store(false, Ordering::Relaxed);
     let _ = worker.join();
     Ok(())
+}
+
+/// 把三级名字优先级落到行上：HUD 覆盖表（names.json）> 运行中注册表 > 默认名。
+///
+/// 每次重绘都从磁盘**重新读** names.json 与（快照里的）注册表，所以运行中：
+/// - 在 VS Code / Claude Code 里改会话名 → 注册表变化在下一轮快照就反映；
+/// - 直接改 `names.json` → 下一次重绘就反映；
+/// - 两边都有 → HUD 覆盖表赢（用户 2026-12-03 裁定「HUD 上面改 ＞ 改会话名」）。
+///
+/// ⚠️ 顺序不能反：`names::apply` **必须**在 `registry::apply` 之后。
+fn resolve_row_names(
+    rows: &mut [view::Row],
+    registry: &crate::registry::Registry,
+    names_dir: &Path,
+) {
+    crate::registry::apply(rows, registry);
+    let overrides = crate::names::load_from(names_dir);
+    crate::names::apply(rows, &overrides);
 }
 
 /// 按当前快照排一帧并提交到分层窗口。
@@ -1834,6 +1850,50 @@ fn section_band_ops(
     );
 }
 
+/// 顶栏按可用宽度折行（旧版 `ui.label` 会按 `max_rect` 自动折行）。
+///
+/// 多来源 + 全机总量同时出现时 320pt 窗宽放不下一行：旧版 egui 折成两行
+/// （`... · 全部` / `2.8M`），顶栏高度随之加一行、下面的会话整体下移。新布局若只画
+/// 单行会被窗口右缘裁掉（"全部 2.8M" 只剩半截），必须照旧折行。
+///
+/// 折行点取空格（顶栏文案的词都是空格分隔的短词）；空行不产生；放得下原样一行。
+fn wrap_text(
+    te: &TextEngine,
+    text: &str,
+    size: f32,
+    family: Family,
+    max_width: f32,
+) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if te.measure(text, size, family) <= max_width {
+        return vec![text.to_owned()];
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in text.split(' ').filter(|w| !w.is_empty()) {
+        let cand = if cur.is_empty() {
+            word.to_owned()
+        } else {
+            format!("{cur} {word}")
+        };
+        if !cur.is_empty() && te.measure(&cand, size, family) > max_width {
+            lines.push(cur);
+            cur = word.to_owned();
+        } else {
+            cur = cand;
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    if lines.is_empty() {
+        lines.push(text.to_owned());
+    }
+    lines
+}
+
 fn header_text(rows: &[view::Row], ledger: &usage::LedgerView, first_scan_done: bool) -> String {
     let hermes_count = rows
         .iter()
@@ -2133,19 +2193,22 @@ fn layout_panel(
     let content_width = (right - left).max(0.0);
     let mut y = content_top;
 
-    // 顶栏
+    // 顶栏（按可用宽度折行；旧版 label 在窄窗下会把「全部 N」折到第二行）
     let header = header_text(rows, ledger, first_scan_done);
-    let header_w = te.measure(&header, HEADER_SIZE, Family::Text);
-    push_text(
-        &mut ops,
-        Pos2::new(left, y),
-        &header,
-        HEADER_SIZE,
-        Family::Text,
-        TEXT_COLOR,
-        header_w,
-    );
-    y += te.height(HEADER_SIZE, Family::Text);
+    let header_line_h = te.height(HEADER_SIZE, Family::Text);
+    for line in wrap_text(te, &header, HEADER_SIZE, Family::Text, content_width) {
+        let w = te.measure(&line, HEADER_SIZE, Family::Text);
+        push_text(
+            &mut ops,
+            Pos2::new(left, y),
+            &line,
+            HEADER_SIZE,
+            Family::Text,
+            TEXT_COLOR,
+            w,
+        );
+        y += header_line_h;
+    }
     rule_op(&mut ops, left, right, y);
     y += HEADER_GAP;
 
@@ -3555,9 +3618,12 @@ mod tests {
     }
 
     fn text_rect_of(frame: &FrameResult, needle: &str) -> Rect {
+        // 从后往前找：顶栏折行后可能单独画出与行内 token 同名的片段（如 "165.0M"），
+        // 行内那一段总是后画、才是调用方要的几何。
         frame
             .ops
             .iter()
+            .rev()
             .find_map(|op| match op {
                 DrawOp::Text {
                     pos,
@@ -4068,7 +4134,7 @@ mod tests {
             let ctx = text_rect_of(&frame, "上下文 100%");
             let tok = text_rect_of(&frame, "165.0M");
             let sub = text_rect_of(&frame, "子代理 12");
-            assert!(tok.left() >= ctx.right() - 0.01, "token 压到上下文：{width}");
+            assert!(tok.left() >= ctx.right() - 0.01, "token 压到上下文：{width} ctx={ctx:?} tok={tok:?}");
             assert!(tok.right() <= sub.left() + 0.01, "token 压到子代理：宽 {width} tok={tok:?} sub={sub:?}");
         }
     }
@@ -4337,5 +4403,252 @@ mod tests {
         assert_eq!(px[100 * DEFAULT_INNER_W as usize + 160], 0xFFFF_FFFF, "面板内部空白处应为不透明白");
         let ink = px.iter().filter(|&&p| (p >> 24) == 255 && (p & 0x00FF_FFFF) != 0x00FF_FFFF).count();
         assert!(ink > 200, "GDI 必须真的把文字和线画进 DIB（非白不透明像素只有 {ink} 个）");
+    }
+
+    // ---- ticket 03：真实快照数据接线判据 ---------------------------------------
+
+    /// 墨迹列（非白像素）找出一段文字实际画到哪 —— 用来验证 GDI 绘制步进与排版量宽一致。
+    fn ink_columns(surf: &mut native::Surface, x0: usize, x1: usize, y0: usize, y1: usize) -> Vec<usize> {
+        let w = surf.width();
+        let h = surf.height();
+        let px = surf.pixels_mut();
+        let mut cols = Vec::new();
+        for x in x0..x1.min(w) {
+            let mut ink = false;
+            for y in y0..y1.min(h) {
+                let p = px[y * w + x];
+                if (p & 0x00FF_FFFF) != 0x00FF_FFFF {
+                    ink = true;
+                    break;
+                }
+            }
+            if ink {
+                cols.push(x);
+            }
+        }
+        cols
+    }
+
+    #[test]
+    fn context_and_token_keep_the_ruled_ink_gap_in_the_rendered_dib() {
+        // ticket 02 遗留缺陷的回归：`上下文 9%` 与今日 token `0` 之间在旧版里墨迹间隙
+        // 是 10px（`%` 墨迹右缘 63、`0` 墨迹左缘 73）；改正前 GDI 绘制步进量错了字体，
+        // `%` 被推右 5px、间隙只剩 4px。这里按真实渲染出的像素断言。
+        let mut r = row("x", State::Working, 10);
+        r.session_id = "s-gap".into();
+        r.context_pct = Some(0.09);
+        let frame = run_ops(&[r]);
+        let te = test_engine();
+        let ctx = frame
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::Text { pos, text, width, .. } if text == "上下文 9%" => Some((*pos, *width)),
+                _ => None,
+            })
+            .expect("必须画出上下文");
+        let tok = frame
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::Text { pos, text, width, .. } if text == "0" => Some((*pos, *width)),
+                _ => None,
+            })
+            .expect("Claude 行的 0 必须照画");
+        assert!(
+            (tok.0.x - (ctx.0.x + ctx.1 + ITEM_SPACING_X)).abs() < 0.01,
+            "token 必须按 排版宽 + ITEM_SPACING_X 排：ctx={:?} tok={:?}",
+            ctx,
+            tok
+        );
+
+        let mut surf = native::Surface::new(DEFAULT_INNER_W as usize, DEFAULT_INNER_H as usize).unwrap();
+        surf.clear_opaque(PANEL_FILL);
+        paint::render_ops(surf.dc(), &frame.ops, &te, 1.0);
+        let y0 = ctx.0.y.floor() as usize;
+        let y1 = (ctx.0.y + 12.0).ceil() as usize;
+        let cols = ink_columns(&mut surf, 0, DEFAULT_INNER_W as usize, y0, y1);
+        let ctx_box_right = (ctx.0.x + ctx.1).ceil() as usize + 1;
+        let tok_box_left = tok.0.x.floor() as usize;
+        let left_ink_right = *cols
+            .iter()
+            .filter(|&&x| x < tok_box_left)
+            .max()
+            .expect("上下文必须有墨迹");
+        let right_ink_left = *cols
+            .iter()
+            .filter(|&&x| x >= tok_box_left)
+            .min()
+            .expect("token 必须有墨迹");
+        assert!(
+            left_ink_right < ctx_box_right,
+            "上下文墨迹右缘 {left_ink_right} 超出了排版框右缘 {ctx_box_right}（步进量错了字体）"
+        );
+        let gap = right_ink_left - left_ink_right - 1;
+        assert!(
+            (7..=12).contains(&gap),
+            "上下文与 token 的墨迹间隙应为旧版的 ~10px，实测 {gap}px（左簇右缘 {left_ink_right}、右簇左缘 {right_ink_left}）"
+        );
+    }
+
+    #[test]
+    fn name_priority_is_hud_then_registry_then_default_and_reloads_from_disk() {
+        let reg_dir = tempdir("names-priority-reg");
+        let names_dir = tempdir("names-priority-hud");
+        let mut template = row("默认名", State::Working, 10);
+        template.session_id = "s-np".into();
+        // 每帧生产里 rows 都是快照里的新克隆（默认名未被上一帧的覆盖写脏），测试照此办理。
+        let mut rows = vec![template.clone()];
+
+        let write_reg = |name: &str| {
+            fs::write(
+                reg_dir.join("1.json"),
+                format!(
+                    r#"{{"pid":1,"sessionId":"s-np","name":"{name}","nameSource":"user","nameSince":1,"updatedAt":1}}"#
+                ),
+            )
+            .unwrap();
+        };
+
+        // ① 只有注册表：用运行中会话的名字
+        write_reg("注册表名");
+        let reg = crate::registry::load_from(&reg_dir);
+        rows = vec![template.clone()];
+        resolve_row_names(&mut rows, &reg, &names_dir);
+        assert_eq!(rows[0].name, "注册表名");
+
+        // ② 写入 names.json：重新解析后 HUD 覆盖表赢
+        fs::write(names_dir.join("names.json"), r#"{"s-np":"HUD 名"}"#).unwrap();
+        rows = vec![template.clone()];
+        resolve_row_names(&mut rows, &reg, &names_dir);
+        assert_eq!(rows[0].name, "HUD 名");
+
+        // ③ 注册表再改名：HUD 覆盖表仍然赢
+        write_reg("又改了一次");
+        let reg = crate::registry::load_from(&reg_dir);
+        rows = vec![template.clone()];
+        resolve_row_names(&mut rows, &reg, &names_dir);
+        assert_eq!(rows[0].name, "HUD 名");
+
+        // ④ 删掉 HUD 覆盖：回落到注册表最新名字（改文件后无需重启）
+        fs::remove_file(names_dir.join("names.json")).unwrap();
+        rows = vec![template.clone()];
+        resolve_row_names(&mut rows, &reg, &names_dir);
+        assert_eq!(rows[0].name, "又改了一次");
+
+        // ⑤ 注册表也没了：回落到默认名
+        fs::remove_file(reg_dir.join("1.json")).unwrap();
+        let reg = crate::registry::load_from(&reg_dir);
+        rows = vec![template.clone()];
+        resolve_row_names(&mut rows, &reg, &names_dir);
+        assert_eq!(rows[0].name, "默认名");
+    }
+
+    #[test]
+    fn a_section_boundary_band_is_skipped_when_the_next_row_does_not_fit() {
+        let mut c = row("Claude 会话", State::Working, 10);
+        c.session_id = "c1".into();
+        let mut d = row("dsh 会话", State::Working, 20);
+        d.session_id = "d1".into();
+        d.source = view::Source::Dsh;
+        // 高度只放得下第一条会话（首条分区条 32 + 会话行 48 之后放不下第二行）
+        let frame = run_ops_sized(&[c, d], 320.0, 180.0, &config::Config::default());
+        let texts: Vec<String> = drawn_texts(&frame).into_iter().map(|(t, _, _)| t).collect();
+        assert!(texts.iter().any(|t| t == "Claude 会话"));
+        assert!(!texts.iter().any(|t| t == "dsh 会话"), "第二条装不下，整条不画：{texts:?}");
+        assert_eq!(band_rects(&frame), 1, "只画首个来源的顶部分区条；边界条不能画在看不见的下一条前面");
+        assert!(!texts.iter().any(|t| t == "dsh"), "边界条标签不应出现：{texts:?}");
+    }
+
+    #[test]
+    fn before_the_first_scan_never_claims_counts_or_totals() {
+        let ledger = ledger_with("sess-a", 72_000_000);
+        let frame = run_frame_full(
+            &[],
+            320.0,
+            260.0,
+            &ledger.view(),
+            false,
+            &config::Config::default(),
+            None,
+        );
+        let text = painted_texts(&frame);
+        assert!(text.contains("● claude 会话"), "{text}");
+        assert!(!text.contains("0 个"), "{text}");
+        assert!(!text.contains("没有活跃会话"), "{text}");
+        assert!(!text.contains("全部 "), "首扫前不写全机总量：{text}");
+
+        // 多来源但首扫未完成：只写「● 会话」，不写计数也不写分项
+        let mut d = row("dsh 会话", State::Working, 20);
+        d.session_id = "d1".into();
+        d.source = view::Source::Dsh;
+        let frame = run_frame_full(
+            &[d],
+            320.0,
+            260.0,
+            &ledger.view(),
+            false,
+            &config::Config::default(),
+            None,
+        );
+        let text = painted_texts(&frame);
+        assert!(text.contains("● 会话"), "{text}");
+        assert!(!text.contains("个"), "首扫前不写数量：{text}");
+        assert!(!text.contains("全部 "), "{text}");
+    }
+
+    #[test]
+    fn a_long_multi_source_header_wraps_to_the_content_width_instead_of_clipping() {
+        let mut h = row("Hermes 会话", State::Done, 10);
+        h.session_id = "h1".into();
+        h.source = view::Source::Hermes;
+        let mut c = row("Claude 会话", State::Working, 20);
+        c.session_id = "c1".into();
+        let mut d = row("dsh 会话", State::Working, 30);
+        d.session_id = "d1".into();
+        d.source = view::Source::Dsh;
+        let ledger = ledger_with("c1", 72_000_000);
+        let extra = usage::parse_usage_line(
+            &serde_json::json!({
+                "type": "assistant",
+                "timestamp": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                "uuid": "u-extra-total",
+                "cwd": "D:/p/proj",
+                "message": {"usage": {"cache_read_input_tokens": 2_700_000u64}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut ledger = ledger;
+        assert!(ledger.add("other", &extra));
+        let frame = run_frame_full(
+            &[h, c, d],
+            DEFAULT_INNER_W,
+            DEFAULT_INNER_H,
+            &ledger.view(),
+            true,
+            &config::Config::default(),
+            None,
+        );
+        let first_rule = horizontal_rule_ys(&frame)[0];
+        let te = test_engine();
+        let header_ops: Vec<(String, Pos2, f32)> = drawn_texts(&frame)
+            .into_iter()
+            .filter(|(_, pos, _)| pos.y < first_rule)
+            .collect();
+        let joined: Vec<&str> = header_ops.iter().map(|(t, _, _)| t.as_str()).collect();
+        let joined_text = joined.join(" ");
+        assert!(joined_text.contains("● 会话 · 3 个（hermes 1 · claude 1 · dsh 1）"), "{joined:?}");
+        assert!(joined_text.contains("全部 74.7M"), "总量不能被裁掉：{joined:?}");
+        for (line, _, w) in &header_ops {
+            assert!(
+                *w <= DEFAULT_INNER_W - 2.0 * INNER_MARGIN as f32 + 0.01,
+                "顶栏行 {line:?} 宽 {w} 超出内容宽"
+            );
+            let _ = te.measure(line, HEADER_SIZE, Family::Text);
+        }
+        assert!(header_ops.len() >= 2, "320pt 窄窗下多来源+总量顶栏必须折行：{joined:?}");
+        assert_eq!(first_rule, header_ops.last().unwrap().1.y + te.height(HEADER_SIZE, Family::Text),
+            "分隔线紧跟最后一行顶栏");
     }
 }
