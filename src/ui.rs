@@ -5825,4 +5825,101 @@ mod tests {
         assert!(texts.iter().any(|t| t == "改名后的标题"), "下一帧必须画新名：{texts:?}");
         assert!(!texts.iter().any(|t| t == "原名"), "旧名不该再出现：{texts:?}");
     }
+
+    // ---- ticket 06：分数 DPI 像素级验证 / 缺中文字体仍可绘制 --------------------
+
+    fn test_engine_at(ppp: f32) -> TextEngine {
+        let face = pick_font(&font_candidates()).and_then(|(path, _)| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(paint::face_for_font_file)
+                .map(|f| f.to_string())
+        });
+        TextEngine::new(face.as_deref(), ppp)
+    }
+
+    #[test]
+    fn fractional_ppp_scales_the_surface_and_rounding_but_keeps_logical_layout() {
+        let rows = vec![row("缩放验证一", State::Working, 72)];
+        let te10 = test_engine();
+        let te15 = test_engine_at(1.5);
+        let layout10 = layout_panel(
+            &te10,
+            &rows,
+            &usage::LedgerView::default(),
+            true,
+            &config::Config::default(),
+            None,
+            vec2(DEFAULT_INNER_W, DEFAULT_INNER_H),
+        );
+        let layout15 = layout_panel(
+            &te15,
+            &rows,
+            &usage::LedgerView::default(),
+            true,
+            &config::Config::default(),
+            None,
+            vec2(DEFAULT_INNER_W, DEFAULT_INNER_H),
+        );
+        // 逻辑版面（字号名义高度合成的行高/顶栏高）与缩放无关；像素尺寸按 ppp 放大。
+        assert!((layout15.fit.header_h - layout10.fit.header_h).abs() < 0.01);
+        assert!((layout15.fit.row_h - layout10.fit.row_h).abs() < 0.01);
+        assert!((layout15.fit.row_advance - layout10.fit.row_advance).abs() < 0.01);
+        let (px_w, px_h) = paint::to_px_size(vec2(DEFAULT_INNER_W, DEFAULT_INNER_H), 1.5);
+        assert_eq!((px_w, px_h), (480, 618));
+        let mut surf = native::Surface::new(px_w, px_h).unwrap();
+        surf.clear_opaque(PANEL_FILL);
+        paint::render_ops(surf.dc(), &layout15.ops, &te15, 1.5);
+        surf.apply_rounding(PANEL_ROUNDING * 1.5);
+        let px = surf.pixels_mut();
+        assert_eq!(px[0], 0, "1.5x 下圆角外仍应全透明");
+        assert_eq!(px[300 * 480 + 240], 0xFFFF_FFFF, "面板内部空白处应不透明白");
+        let ink = px
+            .iter()
+            .filter(|&&p| (p >> 24) == 255 && (p & 0x00FF_FFFF) != 0x00FF_FFFF)
+            .count();
+        assert!(ink > 500, "1.5x 下必须真的画进文字与色块（非白像素 {}）", ink);
+        // 圆角半径按像素放大：半径 15px 时顶行完全不透明的起点必须比半径 10px 更靠右。
+        let mut s10 = native::Surface::new(px_w, px_h).unwrap();
+        s10.clear_opaque(PANEL_FILL);
+        s10.apply_rounding(PANEL_ROUNDING);
+        let first_opaque = |s: &mut native::Surface| {
+            let w = s.width();
+            (0..w)
+                .find(|&x| (s.pixels_mut()[x] >> 24) == 255)
+                .unwrap_or(w)
+        };
+        let x10 = first_opaque(&mut s10);
+        let x15 = first_opaque(&mut surf);
+        assert!(
+            x15 > x10,
+            "半径 15px 的顶行不透明起点应晚于半径 10px（x10={x10} x15={x15}）"
+        );
+    }
+
+    #[test]
+    fn missing_cjk_font_still_renders_digits_and_timer_without_panicking() {
+        let te = TextEngine::new(None, 1.0);
+        // 回落到 Segoe UI：不 panic，数字与计时仍有正宽度。
+        let w = te.measure("01:23", STATE_SIZE, Family::Proportional);
+        assert!(w > 0.0, "缺中文字体时计时宽度仍须可量：{w}");
+        assert!(te.measure("工作中", STATE_SIZE, Family::Proportional) >= 0.0);
+        let mut surf = native::Surface::new(160, 60).unwrap();
+        surf.clear_opaque(PANEL_FILL);
+        let ops = vec![paint::DrawOp::Text {
+            pos: Pos2::new(8.0, 8.0),
+            text: "01:23".into(),
+            size: STATE_SIZE,
+            family: Family::Proportional,
+            color: TEXT_COLOR,
+            width: w,
+        }];
+        paint::render_ops(surf.dc(), &ops, &te, 1.0);
+        let ink = surf
+            .pixels_mut()
+            .iter()
+            .filter(|&&p| (p & 0x00FF_FFFF) != 0x00FF_FFFF)
+            .count();
+        assert!(ink > 30, "缺中文字体时数字计时仍必须画出来（墨迹像素 {}）", ink);
+    }
 }
