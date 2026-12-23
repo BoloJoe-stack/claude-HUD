@@ -3309,7 +3309,10 @@ impl eframe::App for App {
     }
 
     /// 停掉后台轮询线程再让 eframe 拆上下文。睡眠是切片式的，最多等 50 ms。
-    fn on_exit(&mut self) {
+    ///
+    /// 签名里的 `_gl` 是 eframe 在 `glow` 特性下要求的参数（wgpu 构建下没有）；
+    /// 本包已固定走 glow（见 Cargo.toml 里 eframe 那段注释）。
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.alive.store(false, Ordering::Relaxed);
         if let Some(h) = self.worker.take() {
             let _ = h.join();

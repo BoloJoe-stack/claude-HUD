@@ -6,7 +6,12 @@ license = "MIT"
 
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
-eframe = "0.36.2"
+# 渲染后端选 **glow(OpenGL)**，不用 eframe 0.36 的默认 wgpu：
+# wgpu 会同时探测 DX12 + Vulkan + GL 三个后端，把 Intel 显卡驱动的整套 DLL
+# （igc64 / igd12um64xeh / media_bin_64 / igvk64 / igxelpgicd64 …）全部拉进进程，
+# 实测常驻工作集 424 MB、私有提交 350 MB；换成 glow 后 162 MB / 98 MB。
+# 见 docs/工作日志.md「2026-12-23 · 换 glow 渲染后端」。
+eframe = { version = "0.36.2", default-features = false, features = ["accesskit", "default_fonts", "glow", "links", "wayland", "web_screen_reader", "x11"] }
 egui = "0.36.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
