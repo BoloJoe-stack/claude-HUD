@@ -4,10 +4,10 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done (accepted 2026-12-23, commit 59669c5)
 
-- [ ] 新目录工程可 `cargo build --release`，非 UI 模块既有测试全部通过
-- [ ] 程序启动显示空白圆角面板窗口，位置来自配置并夹回可见桌面
-- [ ] 后台轮询运行，`diagnostics.log` 出现 `poll` 行；数据更新能触发窗口重绘
-- [ ] 常驻工作集进入 20 MB 量级（记录实测值：工作集、私有提交、模块清单）
-- [ ] 退出时轮询线程被 join，无残留线程
+- [x] 新目录工程可 `cargo build --release`，非 UI 模块既有测试全部通过
+- [x] 程序启动显示空白圆角面板窗口，位置来自配置并夹回可见桌面
+- [x] 后台轮询运行，`diagnostics.log` 出现 `poll` 行；数据更新能触发窗口重绘
+- [x] 常驻工作集进入 20 MB 量级（记录实测值：工作集、私有提交、模块清单）
+- [x] 退出时轮询线程被 join，无残留线程
