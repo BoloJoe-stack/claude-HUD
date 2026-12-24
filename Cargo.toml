@@ -10,3 +10,6 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 # 依赖只保留数据解析/序列化必需的三个 crate；几何类型在 `src/geom.rs`。
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
+# 文字排版与字形光栅化直接使用旧版 egui 所用的 epaint（纯 CPU，不含任何 GPU 后端），
+# 保证字形、字宽、基线与旧版逐像素一致；中文字体经内存映射零拷贝喂入，不占私有内存。
+epaint = { version = "0.36.2", default-features = false, features = ["default_fonts"] }

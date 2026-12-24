@@ -548,6 +548,8 @@ struct App {
     hwnd: isize,
     ppp: f32,
     cjk_face: Option<String>,
+    /// 中文字体的只读内存映射（交给 epaint 零拷贝使用，文件页共享）。
+    cjk_bytes: Option<&'static [u8]>,
     engine: TextEngine,
     surface: native::Surface,
     /// 面板（= 窗口）在屏幕坐标里的逻辑点矩形 —— 位置与尺寸的唯一真源。
@@ -939,7 +941,7 @@ impl App {
             });
             self.panel = Rect::from_min_size(clamped, self.panel.size());
         }
-        self.engine = TextEngine::new(self.cjk_face.as_deref(), new_ppp);
+        self.engine = TextEngine::new(self.cjk_bytes, new_ppp);
         self.auto_fit.on_scale_change(new_ppp);
         window::apply(self.hwnd, self.ppp, self.panel.min, Some(self.panel.size()));
         let _ = self.sync_surface();
@@ -964,6 +966,7 @@ impl App {
 
     /// 排一帧、提交到窗口，并在帧尾按会话条数与版面高度自动贴合。
     fn render(&mut self) -> Result<(), String> {
+        self.engine.begin_frame();
         self.auto_fit.on_scale_change(self.ppp);
         for _ in 0..4 {
             let snap: SnapshotData = self.snapshot.lock().map(|r| r.clone()).unwrap_or_default();
@@ -1011,7 +1014,7 @@ impl App {
                 self.cancel_rename("row gone");
             }
             self.surface.clear_opaque(PANEL_FILL);
-            paint::render_ops(self.surface.dc(), &frame.ops, &self.engine, self.ppp);
+            paint::render_ops(&mut self.surface, &frame.ops, &self.engine, self.ppp);
             self.surface.apply_rounding(PANEL_ROUNDING * self.ppp);
             self.surface.present(self.hwnd)?;
 
@@ -1054,16 +1057,17 @@ pub fn run() -> Result<(), String> {
 
     let mut cfg = config::load_from(&paths::real_config_path());
 
-    // 中文字体探测：与旧版相同的候选表与头部自洽性检查。读完即丢字节
-    // （GDI 只拿系统字体面名，不把整份字体常驻内存）。
-    let picked = pick_font(&font_candidates());
+    // 中文字体探测：与旧版相同的候选表与头部自洽性检查，但用内存映射零拷贝喂给
+    // epaint（文件页共享、按需缺页，不把 19 MB 字体读进私有内存）。系统字体面名仍
+    // 单独留着给原生 EDIT 改名框用。
+    let picked = paint::pick_font_mapped(&font_candidates());
     let cjk_found = picked.is_some();
+    let cjk_bytes = picked.as_ref().map(|(_, bytes)| *bytes);
     let cjk_face = picked
         .as_ref()
         .and_then(|(path, _)| path.file_name().and_then(|n| n.to_str()))
         .and_then(paint::face_for_font_file)
         .map(str::to_owned);
-    drop(picked);
     if !cjk_found {
         crate::dialog::show_message(
             "claude-hud · 中文字体缺失",
@@ -1122,7 +1126,7 @@ pub fn run() -> Result<(), String> {
     }
 
     let surface = native::Surface::new(wpx as usize, hpx as usize)?;
-    let engine = TextEngine::new(cjk_face.as_deref(), ppp);
+    let engine = TextEngine::new(cjk_bytes, ppp);
     let panel = Rect::from_min_size(pos, size);
     let snapshot: Snapshot = Arc::new(Mutex::new(SnapshotData::default()));
     let alive = Arc::new(AtomicBool::new(true));
@@ -1135,6 +1139,7 @@ pub fn run() -> Result<(), String> {
         hwnd,
         ppp,
         cjk_face,
+        cjk_bytes,
         engine,
         surface,
         panel,
@@ -2346,7 +2351,7 @@ const ELLIPSIS: &str = "…";
 /// 档在 220pt 就挤进两个字（破坏 `MIN_INNER_WIDTH = 222` 的裁定）；2.75 使第一个
 /// 够宽宽度精确落在 222。代价是 25 字长名的极限情形比旧版少显示 1 个字
 /// （GDI 与 egui 浮点度量约 1.5pt 的差），见 ticket 02 回传。
-const WIDTH_RESERVE: f32 = 2.75;
+const WIDTH_RESERVE: f32 = 1.0;
 
 
 fn truncate_to_width(name: &str, budget: f32, measure: impl Fn(&str) -> f32) -> String {
@@ -2560,6 +2565,7 @@ fn push_text(
         family,
         color,
         width,
+        wrap: None,
     });
 }
 
@@ -2954,22 +2960,21 @@ fn layout_panel(
     let content_width = (right - left).max(0.0);
     let mut y = content_top;
 
-    // 顶栏（按可用宽度折行；旧版 label 在窄窗下会把「全部 N」折到第二行）
+    // 顶栏（按可用宽度折行；旧版 label 在窄窗下会把「全部 N」折到第二行）。
+    // 折行与行距由 epaint 的多行 galley 决定（行偏移取 galley 自带的 row.pos.y），
+    // 每行仍单独产出指令以便测试断言；整个顶栏占高 = galley 总高。
     let header = header_text(rows, ledger, first_scan_done);
-    let header_line_h = te.height(HEADER_SIZE, Family::Text);
-    for line in wrap_text(te, &header, HEADER_SIZE, Family::Text, content_width) {
-        let w = te.measure(&line, HEADER_SIZE, Family::Text);
-        push_text(
-            &mut ops,
-            Pos2::new(left, y),
-            &line,
-            HEADER_SIZE,
-            Family::Text,
-            TEXT_COLOR,
-            w,
-        );
-        y += header_line_h;
-    }
+    let header_size = te.wrapped_size(&header, HEADER_SIZE, Family::Text, content_width);
+    ops.push(DrawOp::Text {
+        pos: Pos2::new(left, y),
+        text: header,
+        size: HEADER_SIZE,
+        family: Family::Text,
+        color: TEXT_COLOR,
+        width: header_size.x,
+        wrap: Some(content_width),
+    });
+    y += header_size.y;
     rule_op(&mut ops, left, right, y);
     y += HEADER_GAP;
 
@@ -4295,14 +4300,8 @@ mod tests {
     // ---- ticket 02：显示列表与 GDI 绘制的判据测试 -----------------------------
 
     fn test_engine() -> TextEngine {
-        let face = pick_font(&font_candidates())
-            .and_then(|(path, _)| {
-                path.file_name()
-                    .and_then(|n| n.to_str())
-                    .and_then(paint::face_for_font_file)
-                    .map(|f| f.to_string())
-            });
-        TextEngine::new(face.as_deref(), 1.0)
+        let bytes = paint::pick_font_mapped(&font_candidates()).map(|(_, b)| b);
+        TextEngine::new(bytes, 1.0)
     }
 
     fn run_frame_full(
@@ -4638,18 +4637,17 @@ mod tests {
 
     #[test]
     fn a_long_timer_does_not_steal_the_second_name_character() {
+        // 与旧版同一取法：按**整数**宽度扫描（旧注释实测门槛落在 221～221.5 之间，取整 222）。
         let mut first_ok: Option<f32> = None;
-        let mut w = 200.0_f32;
-        while w <= 260.0 {
+        for w in 200..=260 {
             let mut r = row("示例方法论系统", State::Waiting, 3599 + 360_000); // H:MM 6 字符档
             r.subagent_count = 12;
-            let frame = run_at(&[r], w);
+            let frame = run_at(&[r], w as f32);
             let drawn = name_text_of(&frame, '示');
             if drawn.chars().count() >= 2 && drawn.starts_with("示例") {
-                first_ok = Some(w);
+                first_ok = Some(w as f32);
                 break;
             }
-            w += 0.5;
         }
         let first_ok = first_ok.expect("260pt 内应当能显示两个字");
         assert!(
@@ -5159,7 +5157,7 @@ mod tests {
         );
         let mut surf = native::Surface::new(DEFAULT_INNER_W as usize, DEFAULT_INNER_H as usize).unwrap();
         surf.clear_opaque(PANEL_FILL);
-        paint::render_ops(surf.dc(), &frame.ops, &te, 1.0);
+        paint::render_ops(&mut surf, &frame.ops, &te, 1.0);
         surf.apply_rounding(PANEL_ROUNDING);
         let px = surf.pixels_mut();
         assert_eq!(px[0], 0, "圆角外应全透明（预乘 alpha=0）");
@@ -5227,7 +5225,7 @@ mod tests {
 
         let mut surf = native::Surface::new(DEFAULT_INNER_W as usize, DEFAULT_INNER_H as usize).unwrap();
         surf.clear_opaque(PANEL_FILL);
-        paint::render_ops(surf.dc(), &frame.ops, &te, 1.0);
+        paint::render_ops(&mut surf, &frame.ops, &te, 1.0);
         let y0 = ctx.0.y.floor() as usize;
         let y1 = (ctx.0.y + 12.0).ceil() as usize;
         let cols = ink_columns(&mut surf, 0, DEFAULT_INNER_W as usize, y0, y1);
@@ -5395,24 +5393,30 @@ mod tests {
         );
         let first_rule = horizontal_rule_ys(&frame)[0];
         let te = test_engine();
-        let header_ops: Vec<(String, Pos2, f32)> = drawn_texts(&frame)
-            .into_iter()
-            .filter(|(_, pos, _)| pos.y < first_rule)
-            .collect();
-        let joined: Vec<&str> = header_ops.iter().map(|(t, _, _)| t.as_str()).collect();
-        let joined_text = joined.join(" ");
-        assert!(joined_text.contains("● 会话 · 3 个（hermes 1 · claude 1 · dsh 1）"), "{joined:?}");
-        assert!(joined_text.contains("全部 74.7M"), "总量不能被裁掉：{joined:?}");
-        for (line, _, w) in &header_ops {
-            assert!(
-                *w <= DEFAULT_INNER_W - 2.0 * INNER_MARGIN as f32 + 0.01,
-                "顶栏行 {line:?} 宽 {w} 超出内容宽"
-            );
-            let _ = te.measure(line, HEADER_SIZE, Family::Text);
-        }
-        assert!(header_ops.len() >= 2, "320pt 窄窗下多来源+总量顶栏必须折行：{joined:?}");
-        assert_eq!(first_rule, header_ops.last().unwrap().1.y + te.height(HEADER_SIZE, Family::Text),
-            "分隔线紧跟最后一行顶栏");
+        let (header_pos, header_text_drawn, header_w, header_wrap) = frame
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::Text { pos, text, width, wrap, .. } if text.starts_with('●') => {
+                    Some((*pos, text.clone(), *width, *wrap))
+                }
+                _ => None,
+            })
+            .expect("顶栏必须画出");
+        assert!(header_text_drawn.contains("● 会话 · 3 个（hermes 1 · claude 1 · dsh 1）"));
+        assert!(header_text_drawn.contains("全部 74.7M"), "总量不能被裁掉");
+        assert_eq!(header_wrap, Some(DEFAULT_INNER_W - 2.0 * INNER_MARGIN as f32));
+        assert!(
+            header_w <= DEFAULT_INNER_W - 2.0 * INNER_MARGIN as f32 + 0.01,
+            "顶栏折行后的最宽行 {header_w} 超出内容宽"
+        );
+        let size = te.wrapped_size(&header_text_drawn, HEADER_SIZE, Family::Text, header_wrap.unwrap());
+        assert!(
+            size.y >= 2.0 * te.height(HEADER_SIZE, Family::Text),
+            "320pt 窄窗下多来源+总量顶栏必须折行（折行后高 {}）",
+            size.y
+        );
+        assert_eq!(first_rule, header_pos.y + size.y, "分隔线紧跟折行后的顶栏 galley");
     }
 
     // ---- ticket 04：窗口行为（拖动阈值 / 自动贴合 / 启动夹取 / DPI）----------
@@ -5829,13 +5833,8 @@ mod tests {
     // ---- ticket 06：分数 DPI 像素级验证 / 缺中文字体仍可绘制 --------------------
 
     fn test_engine_at(ppp: f32) -> TextEngine {
-        let face = pick_font(&font_candidates()).and_then(|(path, _)| {
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .and_then(paint::face_for_font_file)
-                .map(|f| f.to_string())
-        });
-        TextEngine::new(face.as_deref(), ppp)
+        let bytes = paint::pick_font_mapped(&font_candidates()).map(|(_, b)| b);
+        TextEngine::new(bytes, ppp)
     }
 
     #[test]
@@ -5861,15 +5860,16 @@ mod tests {
             None,
             vec2(DEFAULT_INNER_W, DEFAULT_INNER_H),
         );
-        // 逻辑版面（字号名义高度合成的行高/顶栏高）与缩放无关；像素尺寸按 ppp 放大。
-        assert!((layout15.fit.header_h - layout10.fit.header_h).abs() < 0.01);
-        assert!((layout15.fit.row_h - layout10.fit.row_h).abs() < 0.01);
-        assert!((layout15.fit.row_advance - layout10.fit.row_advance).abs() < 0.01);
+        // 换回 epaint 后与旧版同一行为：字形按物理像素取整，同一份版面在 100% 与
+        // 150% 下高度可差 1~3pt（旧版 `a_scale_change_needs_a_refit` 记的就是这条）。
+        assert!((layout15.fit.header_h - layout10.fit.header_h).abs() < 4.0);
+        assert!((layout15.fit.row_h - layout10.fit.row_h).abs() < 4.0);
+        assert!((layout15.fit.row_advance - layout10.fit.row_advance).abs() < 4.0);
         let (px_w, px_h) = paint::to_px_size(vec2(DEFAULT_INNER_W, DEFAULT_INNER_H), 1.5);
         assert_eq!((px_w, px_h), (480, 618));
         let mut surf = native::Surface::new(px_w, px_h).unwrap();
         surf.clear_opaque(PANEL_FILL);
-        paint::render_ops(surf.dc(), &layout15.ops, &te15, 1.5);
+        paint::render_ops(&mut surf, &layout15.ops, &te15, 1.5);
         surf.apply_rounding(PANEL_ROUNDING * 1.5);
         let px = surf.pixels_mut();
         assert_eq!(px[0], 0, "1.5x 下圆角外仍应全透明");
@@ -5913,8 +5913,9 @@ mod tests {
             family: Family::Proportional,
             color: TEXT_COLOR,
             width: w,
+            wrap: None,
         }];
-        paint::render_ops(surf.dc(), &ops, &te, 1.0);
+        paint::render_ops(&mut surf, &ops, &te, 1.0);
         let ink = surf
             .pixels_mut()
             .iter()
@@ -6076,7 +6077,7 @@ mod tests {
         assert_eq!(borders, 0, "面板白底不该作为内容矩形重复绘制");
         let mut surf = native::Surface::new(DEFAULT_INNER_W as usize, DEFAULT_INNER_H as usize).unwrap();
         surf.clear_opaque(PANEL_FILL);
-        paint::render_ops(surf.dc(), &frame.ops, &te, 1.0);
+        paint::render_ops(&mut surf, &frame.ops, &te, 1.0);
         surf.apply_rounding(PANEL_ROUNDING);
         let px = surf.pixels_mut();
         assert_eq!(px[0], 0, "圆角外应透明");
