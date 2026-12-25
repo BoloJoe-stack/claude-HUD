@@ -177,7 +177,7 @@ fn image_name_matches(file: &str, exe_name: &str) -> bool {
 /// `recorded_start` 为 `None` 时**跳过**这一级（改造前写下的状态文件没有这个字段）——
 /// 退回 2026-09-23 之前的行为。
 ///
-/// ## 判不准时一律判"还活着"
+/// ## 判不准时一律判"还活着"，但**已终止的进程对象**判死（2026-12-25 补）
 ///
 /// 取不到映像名或创建时间（权限不足、调用失败）时我们**不知道**，此时返回 `true`。理由：
 /// 误判成"已退出"的后果是——先标错、两轮后**把这个会话从界面上抹掉**；而这是个帮人
@@ -185,6 +185,14 @@ fn image_name_matches(file: &str, exe_name: &str) -> bool {
 ///
 /// ⚠️ 两条"不知道"的形状不一样，别混：**映像名不符**是**正面证据**（那是别的程序），
 /// 判死；**取不到创建时间**是没有证据，判活。
+///
+/// ⚠️ **`QueryFullProcessImageNameW` 失败不等于"不知道"**：进程退出后若还有句柄没关
+/// （父/子进程、作业对象等还攥着它），内核进程对象不销毁、pid 不回收 —— 此时
+/// `OpenProcess` 仍成功、创建时间照旧能读，但映像名查询失败（ERROR_GEN_FAILURE）。
+/// 2026-12-25 真机现场：会话 `b5cd8d11` 的宿主 pid 36096 早已退出（`GetExitCodeProcess`
+/// = 129，`tasklist` 查无此进程），却因这条被当成活着，HUD 上一直多出一行「工作中」的
+/// 虚拟调研会话。所以映像名取不到时再看**退出码**：不是 `STILL_ACTIVE` 就是已终止 → 判死；
+/// 退出码也取不到才是真的不知道 → 判活。
 pub fn alive(pid: u32, exe_name: &str, recorded_start: Option<u64>) -> bool {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -199,8 +207,12 @@ pub fn alive(pid: u32, exe_name: &str, recorded_start: Option<u64>) -> bool {
         let mut buf = [0u16; 512];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+        let exited = if ok == 0 { process_exited(h) } else { false };
         let _ = CloseHandle(h);
         if ok == 0 {
+            if exited {
+                return false; // 正面证据：进程对象已终止（未回收的僵尸）
+            }
             return true; // 不知道 → 当作活着，见上
         }
         let path = String::from_utf16_lossy(&buf[..len as usize]);
@@ -213,6 +225,22 @@ pub fn alive(pid: u32, exe_name: &str, recorded_start: Option<u64>) -> bool {
             // 没记（老文件）/ 取不到（判不准）→ 不拿这一级下结论
             _ => true,
         }
+    }
+}
+
+/// 一个**已打开句柄**的进程是否已经终止。
+///
+/// 用 `GetExitCodeProcess`：退出码不是 `STILL_ACTIVE`(259) ⇒ 已终止。只用于
+/// `QueryFullProcessImageNameW` 失败的分支（见 [`alive`]）；取不到退出码时回答 `false`
+/// （没有证据 → 不上判死）。
+fn process_exited(h: *mut core::ffi::c_void) -> bool {
+    const STILL_ACTIVE: u32 = 259;
+    unsafe {
+        let mut code: u32 = 0;
+        if GetExitCodeProcess(h, &mut code) == 0 {
+            return false;
+        }
+        code != STILL_ACTIVE
     }
 }
 
@@ -296,6 +324,7 @@ unsafe extern "system" {
         lp_kernel_time: *mut FileTime,
         lp_user_time: *mut FileTime,
     ) -> i32;
+    fn GetExitCodeProcess(h_process: *mut core::ffi::c_void, lp_exit_code: *mut u32) -> i32;
 }
 
 const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
@@ -585,5 +614,36 @@ mod tests {
 
         // 不存在的 pid：连创建时间都问不出来。
         assert_eq!(start_time(u32::MAX - 3), None, "不存在的 pid 必须给 None");
+    }
+
+    #[test]
+    fn a_terminated_process_object_is_never_called_alive() {
+        // **2026-12-25 真机现场的回归用例**：宿主 pid 36096 的 `claude.exe` 已退出
+        // （`GetExitCodeProcess` 非 `STILL_ACTIVE`、`tasklist` 查无此进程），但进程对象
+        // 被未关的句柄撑着：`OpenProcess` 仍成功、创建时间照旧能读，只有
+        // `QueryFullProcessImageNameW` 失败。旧实现把"取不到映像名"一律判活 ⇒
+        // HUD 上永久多画一行「工作中」的会话（用户报"虚拟调研模块只有一个会话，
+        // HUD 上多出一个"）。
+        //
+        // 复现方式：自己持一份句柄让已退出子进程的对象不销毁，再拿它问 `alive`。
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "exit", "7"])
+            .spawn()
+            .expect("spawn cmd");
+        let pid = child.id();
+        let start = start_time(pid);
+        // 单独持一份句柄（std 的 Child 在 wait 后会把它的那份关掉）。
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        assert!(!h.is_null(), "刚 spawn 的子进程必须能打开句柄");
+        let _ = child.wait();
+        // 进程已终止；我们手里的句柄还在 —— 这正是僵尸状态文件的成因。
+        assert!(process_exited(h), "wait 返回后进程必须已终止");
+        assert!(
+            !alive(pid, "cmd.exe", start),
+            "已终止的进程对象必须判已退出（映像名查不到时用退出码判）"
+        );
+        unsafe {
+            let _ = CloseHandle(h);
+        }
     }
 }
