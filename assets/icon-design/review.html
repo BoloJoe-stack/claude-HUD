@@ -1,0 +1,478 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Icon review</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:14px system-ui,sans-serif;background:#fff;color:#191919}
+header{padding:24px;max-width:1000px}h1{font-size:22px;margin:0 0 12px}p{line-height:1.5}
+.controls{display:flex;gap:16px;flex-wrap:wrap}label{display:grid;gap:6px}input,select{font:inherit;padding:8px;max-width:100%}
+.squint-control{display:flex;align-items:center;align-self:end;min-height:36px}
+main{display:grid;grid-template-columns:1fr 1fr}.theme{padding:24px;min-width:0}.dark{background:#191919;color:#f4f4f4}
+.theme>h2{font-size:12px;font-weight:500;margin:0 0 20px}.card{padding:18px 0;border-bottom:1px solid #8886}
+.family-row{display:flex;flex-wrap:wrap;align-items:center;gap:16px;padding:14px 0 18px;border-bottom:1px solid #8886}
+.family-row:has(>.family-item[data-group]){flex-wrap:nowrap;overflow-x:auto}
+.family-row>.family-item{flex:none}
+.family-divider{align-self:stretch;flex:0 0 1px;min-height:20px;background:currentColor;opacity:.2}
+.group-label{display:inline-block;margin-inline-start:8px;padding:0 5px;border:1px solid #8886;border-radius:3px}
+.context{display:flex;align-items:center;gap:10px;min-height:36px;font-size:16px;line-height:1.5}
+.context svg{flex:none}.sample-text{overflow-wrap:anywhere}.meta{font-size:12px;line-height:1.5;margin-top:8px;opacity:.75;overflow-wrap:anywhere}
+.is-squint .family-row > .family-item > svg,.is-squint .context > svg{filter:blur(var(--squint-blur))}
+.samples{display:flex;align-items:center;gap:20px;flex-wrap:wrap;padding-top:16px}figure{margin:0;display:grid;justify-items:center;gap:10px}
+figcaption{font-size:12px}svg{display:block}summary{cursor:pointer;padding:10px 0;width:fit-content;font-size:12px}
+.card[hidden],.family-item[hidden],.family-divider[hidden]{display:none}#result{font-size:12px}details p{font-size:12px;overflow-wrap:anywhere}
+@media(max-width:700px){main{grid-template-columns:1fr}.controls{display:grid;grid-template-columns:1fr 1fr}.controls label:first-child{grid-column:1/-1}}
+</style>
+<header>
+<h1>Icon review</h1>
+<p>Compare the family beside text at the same display size. Open details for larger samples. Use the product font and browser zoom of 100% for calibration.</p>
+<div class="controls">
+<label>Find an icon<input id="search" type="search" placeholder="Name, concept, tag, or part"></label>
+<label>Display size<select id="size"><option value="master">Master size</option><option value="16">16 px</option><option value="24" selected>24 px</option><option value="32">32 px</option><option value="48">48 px</option><option value="64">64 px</option></select></label>
+<label>Style<select id="style"><option value="">All styles</option><option>fill</option><option>stroke</option></select></label>
+<label>Sample text<input id="text" value="Example text"></label>
+<label class="squint-control"><input id="squint" type="checkbox">Squint (blur)</label>
+</div>
+<p id="result" role="status" aria-live="polite"></p>
+<p>Font stack: system-ui, sans-serif. Font availability must be checked on this device. Display samples do not establish approved use ranges.</p>
+</header>
+<main>
+<section class="theme light" aria-label="Light background"><h2>Light</h2><div class="family-row"><span class="family-item" title="1-panel-light · 256 master · stroke" data-search="1-panel-light · 256 master · stroke" data-master="256" data-ratio="1.0" data-style="stroke"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256.0" height="256" role="img" aria-label="1-panel-light · 256 master · stroke">
+  <title>1-panel-light · 256 master · stroke</title><rect x="12" y="12" width="232" height="232" rx="56" fill="#FFFFFF" stroke="#BEBEBE" stroke-width="10" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#2B2B2B" />
+</svg></span><span class="family-item" title="2-panel-dark · 256 master · fill" data-search="2-panel-dark · 256 master · fill" data-master="256" data-ratio="1.0" data-style="fill"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256.0" height="256" role="img" aria-label="2-panel-dark · 256 master · fill">
+  <title>2-panel-dark · 256 master · fill</title><rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#E8E8E8" />
+</svg></span><span class="family-item" title="3-h-mark · 256 master · fill" data-search="3-h-mark · 256 master · fill" data-master="256" data-ratio="1.0" data-style="fill"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256.0" height="256" role="img" aria-label="3-h-mark · 256 master · fill">
+  <title>3-h-mark · 256 master · fill</title><rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="58" y="60" width="44" height="136" rx="22" fill="#1565C0" />
+  <rect x="154" y="60" width="44" height="136" rx="22" fill="#A01060" />
+  <rect x="80" y="106" width="96" height="44" rx="22" fill="#FFFFFF" />
+</svg></span></div><article class="card" data-search="1-panel-light · 256 master · stroke" data-master="256" data-ratio="1.0" data-style="stroke"><div class="context" style="font-family:system-ui, sans-serif"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256.0" height="256" aria-hidden="true">
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="#FFFFFF" stroke="#BEBEBE" stroke-width="10" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#2B2B2B" />
+</svg><span class="sample-text">Example text</span></div><div class="meta">1-panel-light · 256 master · stroke · <span class="display-size">256</span> px display</div><details><summary>Inspect 1-panel-light</summary><div class="samples"><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="16.0" height="16" aria-hidden="true">
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="#FFFFFF" stroke="#BEBEBE" stroke-width="10" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#2B2B2B" />
+</svg><figcaption>16 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="24.0" height="24" aria-hidden="true">
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="#FFFFFF" stroke="#BEBEBE" stroke-width="10" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#2B2B2B" />
+</svg><figcaption>24 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="32.0" height="32" aria-hidden="true">
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="#FFFFFF" stroke="#BEBEBE" stroke-width="10" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#2B2B2B" />
+</svg><figcaption>32 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="48.0" height="48" aria-hidden="true">
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="#FFFFFF" stroke="#BEBEBE" stroke-width="10" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#2B2B2B" />
+</svg><figcaption>48 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="64.0" height="64" aria-hidden="true">
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="#FFFFFF" stroke="#BEBEBE" stroke-width="10" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#2B2B2B" />
+</svg><figcaption>64 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="96.0" height="96" aria-hidden="true">
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="#FFFFFF" stroke="#BEBEBE" stroke-width="10" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#2B2B2B" />
+</svg><figcaption>96 px</figcaption></figure></div><p>D:\公司项目\claude\开发\claude-hud-cpu\assets\icon-design\1-panel-light.svg</p><p>Intended display sizes: not recorded</p></details></article><article class="card" data-search="2-panel-dark · 256 master · fill" data-master="256" data-ratio="1.0" data-style="fill"><div class="context" style="font-family:system-ui, sans-serif"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256.0" height="256" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#E8E8E8" />
+</svg><span class="sample-text">Example text</span></div><div class="meta">2-panel-dark · 256 master · fill · <span class="display-size">256</span> px display</div><details><summary>Inspect 2-panel-dark</summary><div class="samples"><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="16.0" height="16" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#E8E8E8" />
+</svg><figcaption>16 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="24.0" height="24" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#E8E8E8" />
+</svg><figcaption>24 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="32.0" height="32" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#E8E8E8" />
+</svg><figcaption>32 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="48.0" height="48" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#E8E8E8" />
+</svg><figcaption>48 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="64.0" height="64" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#E8E8E8" />
+</svg><figcaption>64 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="96.0" height="96" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#E8E8E8" />
+</svg><figcaption>96 px</figcaption></figure></div><p>D:\公司项目\claude\开发\claude-hud-cpu\assets\icon-design\2-panel-dark.svg</p><p>Intended display sizes: not recorded</p></details></article><article class="card" data-search="3-h-mark · 256 master · fill" data-master="256" data-ratio="1.0" data-style="fill"><div class="context" style="font-family:system-ui, sans-serif"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256.0" height="256" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="58" y="60" width="44" height="136" rx="22" fill="#1565C0" />
+  <rect x="154" y="60" width="44" height="136" rx="22" fill="#A01060" />
+  <rect x="80" y="106" width="96" height="44" rx="22" fill="#FFFFFF" />
+</svg><span class="sample-text">Example text</span></div><div class="meta">3-h-mark · 256 master · fill · <span class="display-size">256</span> px display</div><details><summary>Inspect 3-h-mark</summary><div class="samples"><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="16.0" height="16" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="58" y="60" width="44" height="136" rx="22" fill="#1565C0" />
+  <rect x="154" y="60" width="44" height="136" rx="22" fill="#A01060" />
+  <rect x="80" y="106" width="96" height="44" rx="22" fill="#FFFFFF" />
+</svg><figcaption>16 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="24.0" height="24" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="58" y="60" width="44" height="136" rx="22" fill="#1565C0" />
+  <rect x="154" y="60" width="44" height="136" rx="22" fill="#A01060" />
+  <rect x="80" y="106" width="96" height="44" rx="22" fill="#FFFFFF" />
+</svg><figcaption>24 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="32.0" height="32" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="58" y="60" width="44" height="136" rx="22" fill="#1565C0" />
+  <rect x="154" y="60" width="44" height="136" rx="22" fill="#A01060" />
+  <rect x="80" y="106" width="96" height="44" rx="22" fill="#FFFFFF" />
+</svg><figcaption>32 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="48.0" height="48" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="58" y="60" width="44" height="136" rx="22" fill="#1565C0" />
+  <rect x="154" y="60" width="44" height="136" rx="22" fill="#A01060" />
+  <rect x="80" y="106" width="96" height="44" rx="22" fill="#FFFFFF" />
+</svg><figcaption>48 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="64.0" height="64" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="58" y="60" width="44" height="136" rx="22" fill="#1565C0" />
+  <rect x="154" y="60" width="44" height="136" rx="22" fill="#A01060" />
+  <rect x="80" y="106" width="96" height="44" rx="22" fill="#FFFFFF" />
+</svg><figcaption>64 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="96.0" height="96" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="58" y="60" width="44" height="136" rx="22" fill="#1565C0" />
+  <rect x="154" y="60" width="44" height="136" rx="22" fill="#A01060" />
+  <rect x="80" y="106" width="96" height="44" rx="22" fill="#FFFFFF" />
+</svg><figcaption>96 px</figcaption></figure></div><p>D:\公司项目\claude\开发\claude-hud-cpu\assets\icon-design\3-h-mark.svg</p><p>Intended display sizes: not recorded</p></details></article></section>
+<section class="theme dark" aria-label="Dark background"><h2>Dark</h2><div class="family-row"><span class="family-item" title="1-panel-light · 256 master · stroke" data-search="1-panel-light · 256 master · stroke" data-master="256" data-ratio="1.0" data-style="stroke"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256.0" height="256" role="img" aria-label="1-panel-light · 256 master · stroke">
+  <title>1-panel-light · 256 master · stroke</title><rect x="12" y="12" width="232" height="232" rx="56" fill="#FFFFFF" stroke="#BEBEBE" stroke-width="10" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#2B2B2B" />
+</svg></span><span class="family-item" title="2-panel-dark · 256 master · fill" data-search="2-panel-dark · 256 master · fill" data-master="256" data-ratio="1.0" data-style="fill"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256.0" height="256" role="img" aria-label="2-panel-dark · 256 master · fill">
+  <title>2-panel-dark · 256 master · fill</title><rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#E8E8E8" />
+</svg></span><span class="family-item" title="3-h-mark · 256 master · fill" data-search="3-h-mark · 256 master · fill" data-master="256" data-ratio="1.0" data-style="fill"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256.0" height="256" role="img" aria-label="3-h-mark · 256 master · fill">
+  <title>3-h-mark · 256 master · fill</title><rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="58" y="60" width="44" height="136" rx="22" fill="#1565C0" />
+  <rect x="154" y="60" width="44" height="136" rx="22" fill="#A01060" />
+  <rect x="80" y="106" width="96" height="44" rx="22" fill="#FFFFFF" />
+</svg></span></div><article class="card" data-search="1-panel-light · 256 master · stroke" data-master="256" data-ratio="1.0" data-style="stroke"><div class="context" style="font-family:system-ui, sans-serif"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256.0" height="256" aria-hidden="true">
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="#FFFFFF" stroke="#BEBEBE" stroke-width="10" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#2B2B2B" />
+</svg><span class="sample-text">Example text</span></div><div class="meta">1-panel-light · 256 master · stroke · <span class="display-size">256</span> px display</div><details><summary>Inspect 1-panel-light</summary><div class="samples"><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="16.0" height="16" aria-hidden="true">
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="#FFFFFF" stroke="#BEBEBE" stroke-width="10" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#2B2B2B" />
+</svg><figcaption>16 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="24.0" height="24" aria-hidden="true">
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="#FFFFFF" stroke="#BEBEBE" stroke-width="10" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#2B2B2B" />
+</svg><figcaption>24 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="32.0" height="32" aria-hidden="true">
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="#FFFFFF" stroke="#BEBEBE" stroke-width="10" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#2B2B2B" />
+</svg><figcaption>32 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="48.0" height="48" aria-hidden="true">
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="#FFFFFF" stroke="#BEBEBE" stroke-width="10" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#2B2B2B" />
+</svg><figcaption>48 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="64.0" height="64" aria-hidden="true">
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="#FFFFFF" stroke="#BEBEBE" stroke-width="10" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#2B2B2B" />
+</svg><figcaption>64 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="96.0" height="96" aria-hidden="true">
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="#FFFFFF" stroke="#BEBEBE" stroke-width="10" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#2B2B2B" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#2B2B2B" />
+</svg><figcaption>96 px</figcaption></figure></div><p>D:\公司项目\claude\开发\claude-hud-cpu\assets\icon-design\1-panel-light.svg</p><p>Intended display sizes: not recorded</p></details></article><article class="card" data-search="2-panel-dark · 256 master · fill" data-master="256" data-ratio="1.0" data-style="fill"><div class="context" style="font-family:system-ui, sans-serif"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256.0" height="256" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#E8E8E8" />
+</svg><span class="sample-text">Example text</span></div><div class="meta">2-panel-dark · 256 master · fill · <span class="display-size">256</span> px display</div><details><summary>Inspect 2-panel-dark</summary><div class="samples"><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="16.0" height="16" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#E8E8E8" />
+</svg><figcaption>16 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="24.0" height="24" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#E8E8E8" />
+</svg><figcaption>24 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="32.0" height="32" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#E8E8E8" />
+</svg><figcaption>32 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="48.0" height="48" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#E8E8E8" />
+</svg><figcaption>48 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="64.0" height="64" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#E8E8E8" />
+</svg><figcaption>64 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="96.0" height="96" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="52" y="32" width="16" height="36" rx="4" fill="#B31F1F" />
+  <rect x="88" y="42" width="104" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="84" width="16" height="36" rx="4" fill="#A16207" />
+  <rect x="88" y="94" width="76" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="136" width="16" height="36" rx="4" fill="#1565C0" />
+  <rect x="88" y="146" width="92" height="16" rx="8" fill="#E8E8E8" />
+  <rect x="52" y="188" width="16" height="36" rx="4" fill="#0F6B2E" />
+  <rect x="88" y="198" width="60" height="16" rx="8" fill="#E8E8E8" />
+</svg><figcaption>96 px</figcaption></figure></div><p>D:\公司项目\claude\开发\claude-hud-cpu\assets\icon-design\2-panel-dark.svg</p><p>Intended display sizes: not recorded</p></details></article><article class="card" data-search="3-h-mark · 256 master · fill" data-master="256" data-ratio="1.0" data-style="fill"><div class="context" style="font-family:system-ui, sans-serif"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256.0" height="256" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="58" y="60" width="44" height="136" rx="22" fill="#1565C0" />
+  <rect x="154" y="60" width="44" height="136" rx="22" fill="#A01060" />
+  <rect x="80" y="106" width="96" height="44" rx="22" fill="#FFFFFF" />
+</svg><span class="sample-text">Example text</span></div><div class="meta">3-h-mark · 256 master · fill · <span class="display-size">256</span> px display</div><details><summary>Inspect 3-h-mark</summary><div class="samples"><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="16.0" height="16" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="58" y="60" width="44" height="136" rx="22" fill="#1565C0" />
+  <rect x="154" y="60" width="44" height="136" rx="22" fill="#A01060" />
+  <rect x="80" y="106" width="96" height="44" rx="22" fill="#FFFFFF" />
+</svg><figcaption>16 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="24.0" height="24" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="58" y="60" width="44" height="136" rx="22" fill="#1565C0" />
+  <rect x="154" y="60" width="44" height="136" rx="22" fill="#A01060" />
+  <rect x="80" y="106" width="96" height="44" rx="22" fill="#FFFFFF" />
+</svg><figcaption>24 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="32.0" height="32" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="58" y="60" width="44" height="136" rx="22" fill="#1565C0" />
+  <rect x="154" y="60" width="44" height="136" rx="22" fill="#A01060" />
+  <rect x="80" y="106" width="96" height="44" rx="22" fill="#FFFFFF" />
+</svg><figcaption>32 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="48.0" height="48" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="58" y="60" width="44" height="136" rx="22" fill="#1565C0" />
+  <rect x="154" y="60" width="44" height="136" rx="22" fill="#A01060" />
+  <rect x="80" y="106" width="96" height="44" rx="22" fill="#FFFFFF" />
+</svg><figcaption>48 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="64.0" height="64" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="58" y="60" width="44" height="136" rx="22" fill="#1565C0" />
+  <rect x="154" y="60" width="44" height="136" rx="22" fill="#A01060" />
+  <rect x="80" y="106" width="96" height="44" rx="22" fill="#FFFFFF" />
+</svg><figcaption>64 px</figcaption></figure><figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="96.0" height="96" aria-hidden="true">
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="#1C1F24" />
+  <rect x="58" y="60" width="44" height="136" rx="22" fill="#1565C0" />
+  <rect x="154" y="60" width="44" height="136" rx="22" fill="#A01060" />
+  <rect x="80" y="106" width="96" height="44" rx="22" fill="#FFFFFF" />
+</svg><figcaption>96 px</figcaption></figure></div><p>D:\公司项目\claude\开发\claude-hud-cpu\assets\icon-design\3-h-mark.svg</p><p>Intended display sizes: not recorded</p></details></article></section>
+</main>
+<script>
+const main=document.querySelector('main'), result=document.querySelector('#result');
+const variants=main.querySelectorAll('.family-item,.card');
+const dividers=main.querySelectorAll('.family-divider');
+const search=document.querySelector('#search'), size=document.querySelector('#size'), style=document.querySelector('#style'), input=document.querySelector('#text');
+const squint=document.querySelector('#squint');
+function update(){
+  const query=search.value.trim().toLowerCase();
+  main.classList.toggle('is-squint',squint.checked);
+  let count=0;
+  for(const variant of variants){
+    variant.hidden=!(variant.dataset.search.includes(query)&&(!style.value||variant.dataset.style===style.value));
+    const px=size.value==='master'?Number(variant.dataset.master):Number(size.value);
+    const svg=variant.querySelector('svg');
+    svg.setAttribute('width',px*Number(variant.dataset.ratio));
+    svg.setAttribute('height',px);
+    svg.style.setProperty('--squint-blur',Math.max(0.8,px*0.075).toFixed(2)+'px');
+    const context=variant.querySelector('.context');
+    if(context){
+      variant.querySelector('.display-size').textContent=px;
+      variant.querySelector('.sample-text').textContent=input.value;
+      context.style.fontSize=px+'px';
+      if(!variant.hidden)count++;
+    }
+  }
+  for(const divider of dividers){
+    const row=divider.parentElement;
+    divider.hidden=!row.querySelector('[data-group="neighbor"]:not([hidden])')||
+                   !row.querySelector('[data-group="target"]:not([hidden])');
+  }
+  result.textContent=count/2+' variants shown in each theme';
+}
+for(const control of [search,size,style,input,squint])control.addEventListener('input',update);
+update();
+</script>
+</html>

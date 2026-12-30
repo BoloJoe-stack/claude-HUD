@@ -24,3 +24,6 @@
 # Python 字节码（hermes-bridge 的单测会生成）
 __pycache__/
 *.pyc
+
+# 本机部署副本（桌面快捷方式指向它），不进公开仓库
+/dist/

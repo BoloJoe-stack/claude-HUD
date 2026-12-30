@@ -43,12 +43,17 @@ const VK_ESCAPE: usize = 0x1B;
 
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
+const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+const WS_SYSMENU: u32 = 0x0008_0000;
 const WS_BORDER: u32 = 0x0080_0000;
 const ES_LEFT: u32 = 0x0000;
 const ES_AUTOHSCROLL: u32 = 0x0080;
 const WS_EX_LAYERED: u32 = 0x0008_0000;
 const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+const WS_EX_APPWINDOW: u32 = 0x0004_0000;
 const WS_EX_TOPMOST: u32 = 0x0000_0008;
+/// `LoadIconW` 的系统默认应用图标（与 v1.x 任务栏上的图标同一个）。
+const IDI_APPLICATION: usize = 32512;
 const DEFAULT_CHARSET: u32 = 1;
 const OUT_DEFAULT_PRECIS: u32 = 0;
 const CLIP_DEFAULT_PRECIS: u32 = 0;
@@ -215,6 +220,7 @@ unsafe extern "system" {
     fn SetTimer(hwnd: *mut c_void, id: usize, elapse: u32, func: *mut c_void) -> usize;
     fn KillTimer(hwnd: *mut c_void, id: usize) -> i32;
     fn LoadCursorW(instance: *mut c_void, name: *const u16) -> *mut c_void;
+    fn LoadIconW(instance: *mut c_void, name: *const u16) -> *mut c_void;
     fn ValidateRect(hwnd: *mut c_void, rect: *const c_void) -> i32;
     fn SetWindowPos(
         hwnd: *mut c_void,
@@ -795,6 +801,37 @@ impl Drop for RenameEdit {
     }
 }
 
+/// 主窗口扩展样式：分层 + **任务栏按钮**（`WS_EX_APPWINDOW`），置顶时再加 `WS_EX_TOPMOST`。
+///
+/// ⚠️ 2026-12-24 的 CPU 改写把主窗口建成了 `WS_EX_TOOLWINDOW`，窗口因此从任务栏与
+/// Alt+Tab 里消失（v1.x 的 eframe 窗口是有任务栏按钮的）；2026-12-30 用户报「HUD
+/// 现在怎么没有图标了，后台程序也不显示」即因此。`WS_EX_APPWINDOW` 与
+/// `WS_EX_TOOLWINDOW` 互斥，这里只给后者留给改名编辑框（小 EDIT 窗不该占任务栏）。
+fn main_window_ex_style(always_on_top: bool) -> u32 {
+    let mut s = WS_EX_LAYERED | WS_EX_APPWINDOW;
+    if always_on_top {
+        s |= WS_EX_TOPMOST;
+    }
+    s
+}
+
+/// 主窗口样式：`WS_POPUP`（无边框）+ `WS_MINIMIZEBOX | WS_SYSMENU` ——
+/// 与 v1.x 相同，点任务栏按钮可以最小化/还原（只有 `WS_EX_APPWINDOW` 没有
+/// `WS_MINIMIZEBOX` 时，点任务栏按钮不会最小化）。
+fn main_window_style() -> u32 {
+    WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU
+}
+
+/// 应用图标：优先取 exe 内嵌资源（`assets/claude-hud.ico`，资源 ID 1，见 `build.rs`），
+/// 取不到时退回系统默认应用图标（与 v1.x 相同）。
+fn app_icon() -> *mut c_void {
+    let h = unsafe { LoadIconW(GetModuleHandleW(std::ptr::null()), 1 as *const u16) };
+    if !h.is_null() {
+        return h;
+    }
+    unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION as *const u16) }
+}
+
 /// 顶层分层窗口句柄的薄封装。
 pub struct Window {
     hwnd: isize,
@@ -813,6 +850,8 @@ impl Window {
         let class_name = wide("ClaudeHudWndClass");
         let window_name = wide(title);
         let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        // 任务栏按钮 / Alt+Tab 的图标：exe 内嵌的 HUD 图标（`assets/claude-hud.ico`）。
+        let icon = app_icon();
         let class = WndClassExW {
             cb_size: std::mem::size_of::<WndClassExW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
@@ -820,12 +859,12 @@ impl Window {
             cb_cls_extra: 0,
             cb_wnd_extra: 0,
             h_instance: hinstance,
-            h_icon: std::ptr::null_mut(),
+            h_icon: icon,
             h_cursor: unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW as *const u16) },
             hbr_background: std::ptr::null_mut(),
             lpsz_menu_name: std::ptr::null(),
             lpsz_class_name: class_name.as_ptr(),
-            h_icon_sm: std::ptr::null_mut(),
+            h_icon_sm: icon,
         };
         let registered = unsafe { RegisterClassExW(&class) };
         if registered == 0 {
@@ -835,16 +874,12 @@ impl Window {
                 return Err(format!("RegisterClassExW 失败：Win32 错误 {err}"));
             }
         }
-        let mut ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW;
-        if always_on_top {
-            ex_style |= WS_EX_TOPMOST;
-        }
         let hwnd = unsafe {
             CreateWindowExW(
-                ex_style,
+                main_window_ex_style(always_on_top),
                 class_name.as_ptr(),
                 window_name.as_ptr(),
-                WS_POPUP,
+                main_window_style(),
                 x,
                 y,
                 width.max(1),
@@ -1127,6 +1162,27 @@ pub fn fill_rounded_premul(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn main_window_stays_on_the_taskbar_and_can_be_minimized() {
+        let ex = main_window_ex_style(false);
+        assert_ne!(ex & WS_EX_APPWINDOW, 0, "主窗口必须出现在任务栏（有图标/按钮）");
+        assert_eq!(ex & WS_EX_TOOLWINDOW, 0, "TOOLWINDOW 会把窗口从任务栏藏掉");
+        assert_eq!(ex & WS_EX_LAYERED, WS_EX_LAYERED, "分层窗口是圆角透明的前提");
+        assert_eq!(ex & WS_EX_TOPMOST, 0, "不置顶时不带 TOPMOST");
+        assert_ne!(main_window_ex_style(true) & WS_EX_TOPMOST, 0);
+
+        let st = main_window_style();
+        assert_eq!(st & WS_POPUP, WS_POPUP, "仍是无边框弹出窗");
+        assert_ne!(st & WS_MINIMIZEBOX, 0, "点任务栏按钮要能最小化");
+        assert_ne!(st & WS_SYSMENU, 0, "Alt+F4 / 任务栏还原要能走系统菜单");
+    }
+
+    #[test]
+    fn the_taskbar_icon_loads() {
+        let icon = app_icon();
+        assert!(!icon.is_null(), "应用图标（内嵌资源或系统默认）必须取得到（否则任务栏是空白图标）");
+    }
 
     #[test]
     fn centre_is_opaque_white_and_the_corner_is_transparent() {

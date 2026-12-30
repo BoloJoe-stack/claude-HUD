@@ -50,7 +50,7 @@
 - **目录与基线**：完整复制 `claude-hud` 到同级 `claude-hud-cpu`（含 `.git` 与 `docs`）。原目录只读；桌面副本与运行中的进程不动，直到用户验收批准换装。
 - **依赖收缩**：移除 eframe、egui、wgpu、glow、winit、raw-window-handle；保留 chrono、serde、serde_json 与 Rust 标准库。新增内部几何类型模块（点、向量、矩形、颜色），替换 `window`、`cursor`、`screen` 与 UI 中对 egui 基础类型的引用，行为不变。
 - **窗口模型**：改为“窗口 = 面板”。取消现行“覆盖显示器的透明画布 + 区域裁剪”方案；拖动与缩放直接对窗口执行 `SetWindowPos`。理由：CPU 重绘与改窗成本低；若保留整屏画布，ARGB 缓冲约 14.5 MB，20 MB 目标无法达成。
-- **透明与圆角**：无边框弹出窗口 + 分层窗口（`WS_EX_LAYERED`、`WS_EX_TOOLWINDOW`，配置置顶时加 `WS_EX_TOPMOST`）；通过 `UpdateLayeredWindow` 提交预乘 BGRA 位图；面板 10pt 圆角由逐像素距离计算覆盖率做抗锯齿；圆角外像素 alpha 为 0，天然可点击穿透。
+- **透明与圆角**：无边框弹出窗口 + 分层窗口（`WS_EX_LAYERED`；2026-12-30 修正：主窗口用 `WS_EX_APPWINDOW` 保留任务栏按钮与图标，不用 `WS_EX_TOOLWINDOW`；配置置顶时加 `WS_EX_TOPMOST`）；通过 `UpdateLayeredWindow` 提交预乘 BGRA 位图；面板 10pt 圆角由逐像素距离计算覆盖率做抗锯齿；圆角外像素 alpha 为 0，天然可点击穿透。
 - **绘制**：内存 DC + 32 位 DIB Section（随面板像素尺寸重建）；GDI 文本（灰度抗锯齿质量）。内嵌数码子集通过 `AddFontMemResourceEx` 注册；中文字体按候选表映射到系统字体面（如 `msyh.ttc` → Microsoft YaHei），运行时不再把整份字体文件字节常驻内存。字号常量不变（17 / 15 / 13 / 11.25），行高与文字宽度用 GDI 度量，纵向间距常量保持 16 / 14 / 8 / 38 与原版语义（文字块之间量得的间距）。混合字符串按字符分段选字体：比例族中数字与冒号走数码字体、其余走中文字体；顶栏与会名族不使用数码字体；分区条假粗体沿用水平 0.4pt 重绘。分隔线与色块用实心矩形绘制。
 - **布局引擎**：由 egui 的隐式布局改为显式纵向游标 + 绘制指令列表（矩形、线、文本）。同一份布局函数同时服务生产绘制与测试记录器（记录器收集指令，不触达 GDI）。保留 `PanelFit`、自动贴合纯函数、颜色分配（FNV 哈希 + 贪心调色板 + 可见集撞色修复）、文本截断、状态词/计时/上下文/token/子代理格式化、状态色与阈值色、拖动规划（`resize_direction_at`、`plan_drag`）等纯逻辑。
 - **交互**：窗口过程直接处理鼠标消息；左键按下后捕获鼠标，位移超过阈值才进入拖动；边缘 8pt 判定缩放方向；左键状态以 `GetAsyncKeyState` 作为事件丢失时的兜底；位置停稳 1 秒后按 `should_save_pos` 判据回写配置；拖动中通过 `GetCursorPos` 取屏幕坐标并按逻辑点计算几何，避免正反馈。
