@@ -458,10 +458,13 @@ struct RenameEditState {
 
 /// 自动贴合（窗口高度随会话条数伸缩）的跨帧状态与闸门。
 ///
-/// 闸门与旧版 `App::auto_fit` 一致：
+/// 闸门：
 /// 1. 首轮扫描还没落地时不动；
 /// 2. 正在按下/拖动/缩放时不动；
-/// 3. 条数没变且目标高度变化 ≤ 2pt 时不动（用户手动拉出来的高度不被拽回）。
+/// 3. 条数没变、目标高度变化 ≤ 2pt **且当前高度装得下全部会话**时不动
+///    （用户手动拉出来的高度不被拽回）。
+/// 4. **装不下就必长回**（2026-12-31 加）：当前高度比目标还矮 ⇒ 最后一条会被整个
+///    藏掉、底下却留一块空白 —— 这不算"用户想要的高度"，必须补回刚好装下的高度。
 #[derive(Default, Clone, Debug)]
 struct AutoFitState {
     rows: Option<usize>,
@@ -501,7 +504,14 @@ impl AutoFitState {
         }
         let target = auto_fit_target(rows, metrics, panel, monitor);
         let layout_changed = self.need.is_none_or(|n| (n - target).abs() > 2.0);
-        if self.rows == Some(rows) && !layout_changed {
+        // **当前高度装不下全部会话 ⇒ 必须长回去**（2026-12-31 修，用户报「只显示一个，
+        // 然后留出下方一段空白」）。旧闸门只看"条数/目标变没变"：用户手拖到比目标矮的
+        // 位置（三条会话拖到 268 ⇒ 第三条被整条藏掉、底下还留一块空白）之后，条数与目标
+        // 都没变 ⇒ 窗口就一直停在那儿（日志里 12-29 18:00 手拖到 286 后停了一整夜；
+        // 隔离实例 268 用旧 exe 复现第三条消失），直到条数变化才顺手修好。
+        // 往高里拖（留些空白）照旧不拽回，只有"矮到装不下"才管。
+        let content_cut = target > panel.height() + 0.01;
+        if self.rows == Some(rows) && !layout_changed && !content_cut {
             return None;
         }
         self.rows = Some(rows);
@@ -2036,7 +2046,11 @@ fn plan_drag(
 
     // **最小尺寸**：用户 2026-09-17 要"设置最小的大小限制"。夹住之后要把**被拖的那条边**
     // 顶回去，否则窗口会一边缩一边跑（看起来像在飘）。
-    let min_outer = vec2(MIN_INNER_WIDTH, MIN_INNER_HEIGHT) + gap;
+    //
+    // 高度取 `min(MIN_INNER_HEIGHT, 当前高度)`：自动贴合在只有一两条会话时会给出比 160
+    // **更矮**的窗口（2026-12-31 起，见 [`auto_fit_target`]）—— 那种窗口上手一拖不该反而
+    // 被撑回 160（用户只是想拖它，不是要它变高）。比 160 高的窗口照旧夹在 160。
+    let min_outer = vec2(MIN_INNER_WIDTH, MIN_INNER_HEIGHT.min(session.outer.height())) + gap;
     let mut size = max - min;
     // 夹住时**只需要动 `min`**：尺寸已经由 `size` 决定，`max` 是从它推出来的，
     // 再回写一遍是死代码（编译器会报 `value assigned to max is never read` —— 实测报过）。
@@ -2463,8 +2477,15 @@ fn auto_fit_target(
 ) -> f32 {
     // `inner − available_h` 是面板上下内边距，**同一帧里**量出来的两个数相减 ⇒ 这条
     // 式子的结果与窗口当前高矮无关（窗口没落在目标上时算出来的仍是同一个目标）。
-    let mut height =
-        (inner.height() + metrics.delta(rows) + AUTO_FIT_BOTTOM_PAD).max(MIN_INNER_HEIGHT);
+    //
+    // ⚠️ **不套 `MIN_INNER_HEIGHT` 的下限**（2026-12-31 修，用户报「只显示一个，然后
+    // 留出下方一段空白」）。那个 160 是**手动拖动**的下限（"至少看得清一条会话"），
+    // 它的算式把行尾空白与会话间空白（`ROW_BOTTOM_GAP 8 + EXTRA_ROW_GAP 38`）也算进了
+    // "一条会话"；而自动贴合用的 `content_h` 刻意只算到正文底。拿 160 去顶自动贴合，
+    // 只有一条会话时内容只要 105pt、窗口却被撑到 160 ⇒ 一条会话底下平白空出 55pt。
+    // 贴合的目标就是"刚好装下内容 + 底部余量"，不再另设地板（0 条会话时按顶栏 +
+    // 「没有活跃会话」算，同样不会塌成一条缝）。
+    let mut height = inner.height() + metrics.delta(rows) + AUTO_FIT_BOTTOM_PAD;
     // 上限 = 最近那块屏的高度：会话再多也不许把窗口长到屏幕外。
     if let Some(monitor) = monitor {
         height = height.min(monitor.height());
@@ -4288,6 +4309,24 @@ mod tests {
     }
 
     #[test]
+    fn resizing_a_window_shorter_than_the_minimum_never_snaps_it_up() {
+        // 自动贴合在一条会话时会把窗口贴到 105pt（矮于 MIN_INNER_HEIGHT 160，见
+        // auto_fit_target）：这种窗口上手拖，往**上**拖（想变矮）不该反而被撑回 160。
+        let desk = big_desktop();
+        let outer = Rect::from_min_max(Pos2::ZERO, Pos2::new(320.0, 105.0));
+        let geo = drag_geo(pos2(260.0, 104.0), vec2(0.0, -30.0), outer, &desk).expect("应算出几何");
+        let size = geo.inner.expect("缩放应带尺寸");
+        assert!(
+            (size.y - 105.0).abs() < 0.5,
+            "矮于最小高度的窗口不能被拖得反而变高：实测 {}",
+            size.y
+        );
+        let geo = drag_geo(pos2(260.0, 104.0), vec2(0.0, 20.0), outer, &desk).expect("应算出几何");
+        let size = geo.inner.expect("缩放应带尺寸");
+        assert!((size.y - 125.0).abs() < 0.5, "往下拖照常变高：实测 {}", size.y);
+    }
+
+    #[test]
     fn pressing_in_the_middle_drags_the_window_instead_of_resizing_it() {
         let desk = big_desktop();
         let outer = Rect::from_min_max(Pos2::ZERO, Pos2::new(320.0, 360.0));
@@ -5464,11 +5503,13 @@ mod tests {
         let (size, _) = st
             .plan(1, true, false, &fit, panel, Some(monitor))
             .expect("首扫落地后必须补上这次贴合");
-        assert_eq!(size, vec2(320.0, MIN_INNER_HEIGHT));
+        // 一条会话：content_h(1) = 33 + 48 = 81 ⇒ 380 + (81 − 364) + 8 = 105。
+        // 不再套 MIN_INNER_HEIGHT(160)：那会让一条会话底下空出 55pt（2026-12-31 修）。
+        assert_eq!(size, vec2(320.0, 105.0));
 
         let panel2 = Rect::from_min_size(panel.min, size);
         let fit2 = PanelFit {
-            available_h: MIN_INNER_HEIGHT - 16.0,
+            available_h: 105.0 - 16.0,
             ..fit.clone()
         };
         assert!(
@@ -5483,6 +5524,43 @@ mod tests {
         assert!(
             st2.plan(1, true, true, &fit, panel, Some(monitor)).is_none(),
             "用户正在拖动/缩放，面板归他管"
+        );
+    }
+
+    #[test]
+    fn a_manual_shrink_that_hides_the_last_session_is_grown_back() {
+        // 三条会话的贴合目标是 293；用户手拖到 286（矮 7pt，底部余量被吃光，再矮 1pt 以上
+        // 第三条就直接不画了）。旧闸门只看条数/目标 ⇒ 窗口一直停在 286（日志里 12-29
+        // 18:00 手拖之后停了一整夜），直到条数变化才被顺手修好。
+        let fit = auto_fit_fixture();
+        let monitor = desk_2560();
+        let panel = Rect::from_min_size(pos2(100.0, 100.0), vec2(320.0, 380.0));
+        let mut st = AutoFitState::default();
+        st.on_scale_change(1.0);
+        let (size, _) = st.plan(3, true, false, &fit, panel, Some(monitor)).expect("先贴到 293");
+        assert!((size.y - 293.0).abs() < 0.01);
+
+        // 用户把窗口拖到 286（比目标 293 矮 7pt；内容底线是 285，286 已经贴着底）。
+        // 条数没变、目标也没变。
+        let cut = Rect::from_min_size(panel.min, vec2(320.0, 286.0));
+        let cut_fit = PanelFit {
+            available_h: 286.0 - 16.0,
+            ..fit.clone()
+        };
+        let (size, _) = st
+            .plan(3, true, false, &cut_fit, cut, Some(monitor))
+            .expect("装不下全部会话时必须长回去");
+        assert!((size.y - 293.0).abs() < 0.01, "应长回 293，实测 {}", size.y);
+
+        // 反向对照：往高里拖（留些空白）照旧不拽回。
+        let tall = Rect::from_min_size(panel.min, vec2(320.0, 400.0));
+        let tall_fit = PanelFit {
+            available_h: 400.0 - 16.0,
+            ..fit.clone()
+        };
+        assert!(
+            st.plan(3, true, false, &tall_fit, tall, Some(monitor)).is_none(),
+            "用户手动拉高的高度不许被拽回"
         );
     }
 
@@ -5637,9 +5715,18 @@ mod tests {
             DEFAULT_INNER_H,
             &config::Config::default(),
         );
+        // 一条会话：content_h(1) = 33 + 48 = 81 ⇒ 上下边距 16 + 81 + 底部余量 8 = 105。
+        // 关键是**没有**被 MIN_INNER_HEIGHT(160) 顶上去 —— 那会让一条会话底下空出 55pt
+        // （用户 2026-12-31 报的「只显示一个，然后留出下方一段空白」）。
+        let one_target = auto_fit_target(1, &one.fit, panel, Some(monitor));
         assert!(
-            (auto_fit_target(1, &one.fit, panel, Some(monitor)) - MIN_INNER_HEIGHT).abs() < 0.01,
-            "一条会话贴到最小高度 160"
+            (one_target - 105.0).abs() < 0.01,
+            "一条会话的目标高度应为 105，实测 {one_target}"
+        );
+        let tail_blank = one_target - (one.fit.content_h(1) + 2.0 * INNER_MARGIN as f32);
+        assert!(
+            tail_blank <= AUTO_FIT_BOTTOM_PAD + 0.01,
+            "一条会话底下只该留 AUTO_FIT_BOTTOM_PAD ({AUTO_FIT_BOTTOM_PAD})，实测留 {tail_blank}"
         );
 
         let rows5 = make_rows(5);
